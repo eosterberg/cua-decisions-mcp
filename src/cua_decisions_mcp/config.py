@@ -9,6 +9,8 @@ from pathlib import Path
 
 
 DEFAULT_DECISION_MODEL = "gemini-decision-2"
+_DOTENV_LOADED = False
+_CACHED_CONFIG: tuple[tuple[str, ...], CuaConfig] | None = None
 
 
 def _load_dotenv_file(path: Path) -> None:
@@ -40,13 +42,17 @@ def _load_dotenv_file(path: Path) -> None:
 
 def _load_dotenv_into_env(dotenv_path: Path | None = None) -> None:
     """Load .env from explicit path, cwd, or repo root (process env always takes precedence)."""
+    global _DOTENV_LOADED
     if dotenv_path is not None:
         _load_dotenv_file(dotenv_path)
+        return
+    if _DOTENV_LOADED:
         return
     _load_dotenv_file(Path.cwd() / ".env")
     repo_env = Path(__file__).resolve().parents[2] / ".env"
     if repo_env != Path.cwd() / ".env":
         _load_dotenv_file(repo_env)
+    _DOTENV_LOADED = True
 
 
 def _get_float_env(var_name: str, default: float) -> float:
@@ -57,6 +63,13 @@ def _get_float_env(var_name: str, default: float) -> float:
         return float(raw)
     except ValueError:
         return default
+
+
+def _get_bool_env(var_name: str, default: bool) -> bool:
+    raw = os.environ.get(var_name, "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
 
 
 def _resolve_cua_driver_path() -> str:
@@ -72,6 +85,17 @@ def _resolve_cua_driver_path() -> str:
     return "cua-driver"
 
 
+def _env_fingerprint() -> tuple[str, ...]:
+    return (
+        os.environ.get("GEMINI_API_KEY", ""),
+        os.environ.get("CUA_DRIVER_PATH", ""),
+        os.environ.get("CUA_DEFAULT_CONFIDENCE", ""),
+        os.environ.get("CUA_CHOICE_MARGIN", ""),
+        os.environ.get("CUA_DESTRUCTIVE_SCORE_LIMIT", ""),
+        os.environ.get("CUA_PERSISTENT_MCP", ""),
+    )
+
+
 @dataclass(frozen=True)
 class CuaConfig:
     """Immutable runtime configuration loaded from environment variables."""
@@ -82,6 +106,9 @@ class CuaConfig:
     decision_model: str = DEFAULT_DECISION_MODEL
     api_version: str = "v1beta"
     cua_driver_path: str = field(default_factory=_resolve_cua_driver_path)
+    persistent_cua_mcp: bool = field(
+        default_factory=lambda: _get_bool_env("CUA_PERSISTENT_MCP", True)
+    )
 
     default_confidence_threshold: float = field(
         default_factory=lambda: _get_float_env("CUA_DEFAULT_CONFIDENCE", 0.85)
@@ -94,7 +121,21 @@ class CuaConfig:
     )
 
 
-def load_config(dotenv_path: Path | None = None) -> CuaConfig:
-    """Load fresh configuration from the current environment (and optional .env fallback)."""
-    _load_dotenv_into_env(dotenv_path=dotenv_path)
-    return CuaConfig()
+def load_config(dotenv_path: Path | None = None, reload: bool = False) -> CuaConfig:
+    """Load configuration from the current environment (cached when env is unchanged)."""
+    global _CACHED_CONFIG
+    if dotenv_path is not None:
+        _load_dotenv_into_env(dotenv_path=dotenv_path)
+        return CuaConfig()
+
+    if reload:
+        _CACHED_CONFIG = None
+    _load_dotenv_into_env()
+
+    fp = _env_fingerprint()
+    if _CACHED_CONFIG is not None and _CACHED_CONFIG[0] == fp:
+        return _CACHED_CONFIG[1]
+
+    cfg = CuaConfig()
+    _CACHED_CONFIG = (fp, cfg)
+    return cfg

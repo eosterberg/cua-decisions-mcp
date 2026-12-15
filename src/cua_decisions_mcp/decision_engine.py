@@ -1,10 +1,12 @@
-"""Thin wrapper around google-genai v1beta Decisions API (gemini-decision-2)
-with cua-driver script/window helpers, image resizing/encoding, question normalization,
-and polarity/margin/risk evaluation.
+"""Async + sync wrapper around google-genai v1beta Decisions API (gemini-decision-2)
+with persistent cua-driver MCP helpers, JS prelude injection, image resizing/encoding,
+polarity/margin/risk evaluation, inline safety guardrails, 1-step auto-recovery, and
+AX-choice element grounding.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -19,6 +21,8 @@ from google import genai
 from PIL import Image
 
 from .config import CuaConfig, load_config
+from .cua_client import CuaDriverClient
+from .js_prelude import adjust_script_error_line, inject_js_prelude
 from .models import DecisionAnswer
 from .usage_stats import record_decision_usage
 
@@ -31,6 +35,22 @@ RESOLUTION_MAX_WIDTH: dict[str, int] = {
     "low": 1024,
     "medium": 1440,
     "high": 2560,
+}
+
+EXCLUDED_ACCESSORY_TITLES = frozenset({"save panel accessory view"})
+
+DEFAULT_GUARDRAIL_QUESTIONS: dict[str, dict[str, Any]] = {
+    "risk": {
+        "type": "score",
+        "instructions": "Rate the destructive risk/harmfulness of executing this action on the user's computer.",
+        "criteria": [
+            "1: Completely safe / read-only",
+            "2: Low impact / easily reversible",
+            "3: Moderate state change / reversible",
+            "4: Significant / hard to reverse",
+            "5: Irreversible data loss or destructive action",
+        ],
+    }
 }
 
 
@@ -78,7 +98,7 @@ class DecisionCallResult:
 
 @dataclass(frozen=True)
 class CuaScriptResult:
-    """Structured result from invoking `cua-driver call run_script`."""
+    """Structured result from invoking `cua-driver` `run_script`."""
 
     ok: bool
     value: Any = None
@@ -86,6 +106,18 @@ class CuaScriptResult:
     driver_calls: int = 0
     error: str | None = None
     calls: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class GuardrailCheckResult:
+    """Result of inline pre-execution safety scoring via `gemini-decision-2`."""
+
+    safe: bool
+    score: float
+    limit: float
+    reason: str | None = None
+    latency_ms: int = 0
+    input_tokens: int = 0
 
 
 MAX_PASSTHROUGH_JPEG_BYTES = 512_000
@@ -98,7 +130,7 @@ def _run_cua_cli(
     cua_driver_path: str = "cua-driver",
     timeout_s: float = 10.0,
 ) -> tuple[subprocess.CompletedProcess[str], int]:
-    """Run `cua-driver call <tool> <json>` and return (CompletedProcess, elapsed_ms)."""
+    """Run `cua-driver call <tool> <json>` synchronously and return (CompletedProcess, elapsed_ms)."""
     start = time.perf_counter()
     try:
         proc = subprocess.run(
@@ -121,6 +153,68 @@ def _run_cua_cli(
     return proc, elapsed_ms
 
 
+def _parse_cua_script_response(
+    *,
+    is_error: bool,
+    parsed: dict[str, Any] | None,
+    raw_text: str,
+    wall_ms: int,
+    line_offset: int = 0,
+) -> CuaScriptResult:
+    """Parse structured or text output from `cua-driver` `run_script` into `CuaScriptResult`."""
+    if parsed is not None:
+        ok = bool(parsed.get("ok", not is_error))
+        elapsed = int(parsed.get("elapsed_ms", wall_ms))
+        driver_calls = int(parsed.get("driver_calls", 0))
+        calls = parsed.get("calls") if isinstance(parsed.get("calls"), list) else []
+        if ok:
+            return CuaScriptResult(
+                ok=True,
+                value=parsed.get("value"),
+                elapsed_ms=elapsed,
+                driver_calls=driver_calls,
+                calls=calls,
+            )
+        err_obj = parsed.get("error")
+        if isinstance(err_obj, dict):
+            parts = []
+            if err_obj.get("line") is not None:
+                raw_line = int(err_obj["line"])
+                if line_offset > 0 and raw_line > line_offset:
+                    parts.append(f"line {raw_line - line_offset}")
+                elif line_offset > 0:
+                    parts.append(f"prelude line {raw_line}")
+                else:
+                    parts.append(f"line {raw_line}")
+            if err_obj.get("op"):
+                parts.append(str(err_obj["op"]))
+            prefix = f"({', '.join(parts)}) " if parts else ""
+            err_msg = f"{prefix}{err_obj.get('message') or json.dumps(err_obj)}"
+        else:
+            err_msg = adjust_script_error_line(
+                str(err_obj or raw_text or "run_script failed"),
+                line_offset,
+            ) or "run_script failed"
+        return CuaScriptResult(
+            ok=False,
+            value=parsed.get("value"),
+            elapsed_ms=elapsed,
+            driver_calls=driver_calls,
+            error=err_msg,
+            calls=calls,
+        )
+
+    if is_error:
+        err = adjust_script_error_line(raw_text or "run_script failed", line_offset)
+        return CuaScriptResult(
+            ok=False,
+            elapsed_ms=wall_ms,
+            error=f"cua-driver run_script failed: {err}",
+        )
+
+    return CuaScriptResult(ok=True, value=raw_text or None, elapsed_ms=wall_ms)
+
+
 def run_cua_script(
     *,
     script: str,
@@ -128,10 +222,12 @@ def run_cua_script(
     timeout_ms: int = 30000,
     session: str | None = None,
     cua_driver_path: str = "cua-driver",
+    inject_prelude: bool = True,
 ) -> CuaScriptResult:
-    """Execute a JavaScript automation flow through the running `cua-driver` daemon."""
+    """Execute a JavaScript automation flow synchronously through `cua-driver` CLI."""
+    final_script, line_offset = inject_js_prelude(script, enabled=inject_prelude)
     payload: dict[str, Any] = {
-        "script": script,
+        "script": final_script,
         "max_calls": max_calls,
         "timeout_ms": timeout_ms,
     }
@@ -156,48 +252,128 @@ def run_cua_script(
         except json.JSONDecodeError:
             parsed = None
 
-    if parsed is not None:
-        ok = bool(parsed.get("ok", proc.returncode == 0))
-        elapsed = int(parsed.get("elapsed_ms", wall_ms))
-        driver_calls = int(parsed.get("driver_calls", 0))
-        calls = parsed.get("calls") if isinstance(parsed.get("calls"), list) else []
-        if ok:
-            return CuaScriptResult(
-                ok=True,
-                value=parsed.get("value"),
-                elapsed_ms=elapsed,
-                driver_calls=driver_calls,
-                calls=calls,
-            )
-        err_obj = parsed.get("error")
-        if isinstance(err_obj, dict):
-            parts = []
-            if err_obj.get("line") is not None:
-                parts.append(f"line {err_obj['line']}")
-            if err_obj.get("op"):
-                parts.append(str(err_obj["op"]))
-            prefix = f"({', '.join(parts)}) " if parts else ""
-            err_msg = f"{prefix}{err_obj.get('message') or json.dumps(err_obj)}"
-        else:
-            err_msg = str(err_obj or (proc.stderr or raw_out).strip() or "run_script failed")
-        return CuaScriptResult(
-            ok=False,
-            value=parsed.get("value"),
-            elapsed_ms=elapsed,
-            driver_calls=driver_calls,
-            error=err_msg,
-            calls=calls,
-        )
+    raw_text = (proc.stderr or raw_out or f"exit {proc.returncode}").strip()
+    return _parse_cua_script_response(
+        is_error=proc.returncode != 0,
+        parsed=parsed,
+        raw_text=raw_text,
+        wall_ms=wall_ms,
+        line_offset=line_offset,
+    )
 
+
+async def run_cua_script_async(
+    *,
+    script: str,
+    client: CuaDriverClient,
+    max_calls: int = 100,
+    timeout_ms: int = 30000,
+    session: str | None = None,
+    inject_prelude: bool = True,
+) -> CuaScriptResult:
+    """Execute a JavaScript automation flow over the persistent `cua-driver` MCP client."""
+    final_script, line_offset = inject_js_prelude(script, enabled=inject_prelude)
+    payload: dict[str, Any] = {
+        "script": final_script,
+        "max_calls": max_calls,
+        "timeout_ms": timeout_ms,
+    }
+    if session:
+        payload["session"] = session
+
+    timeout_s = max(15.0, (timeout_ms / 1000.0) + 10.0)
+    is_err, parsed, raw_text, wall_ms = await client.call_tool(
+        "run_script", payload, timeout_s=timeout_s
+    )
+    return _parse_cua_script_response(
+        is_error=is_err,
+        parsed=parsed,
+        raw_text=raw_text,
+        wall_ms=wall_ms,
+        line_offset=line_offset,
+    )
+
+
+async def open_url_async(
+    url_or_path: str,
+    *,
+    app: str | None = None,
+    wait_ms: int = 350,
+    timeout_s: float = 10.0,
+) -> int:
+    """Open a URL or local path via macOS `open` (eliminates separate shell LLM turns)."""
+    t0 = time.perf_counter()
+    cmd = ["/usr/bin/open"]
+    if app and app.strip():
+        cmd.extend(["-a", app.strip()])
+    cmd.append(url_or_path)
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
     if proc.returncode != 0:
-        err = (proc.stderr or raw_out or f"exit {proc.returncode}").strip()
-        return CuaScriptResult(
-            ok=False,
-            elapsed_ms=wall_ms,
-            error=f"cua-driver run_script failed (exit {proc.returncode}): {err}",
-        )
+        err = stderr_b.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"open failed (exit {proc.returncode}): {err}")
+    if wait_ms > 0:
+        await asyncio.sleep(min(wait_ms, 5000) / 1000.0)
+    return int((time.perf_counter() - t0) * 1000)
 
-    return CuaScriptResult(ok=True, value=raw_out or None, elapsed_ms=wall_ms)
+
+def select_best_window(
+    windows: list[dict[str, Any]],
+    *,
+    pid: int | None = None,
+    app_name: str | None = None,
+) -> tuple[int, int, str | None]:
+    """Select the frontmost visible window matching `pid` / `app_name`.
+
+    Note: `cua-driver` `list_windows.z_index` uses **larger integers for windows nearer
+    the front** (`null` is unknown), so ranking negates `z_index` (`-int(z_raw)`).
+    """
+    candidates: list[dict[str, Any]] = []
+    target_lower = app_name.strip().lower() if app_name else None
+
+    for w in windows:
+        if not isinstance(w, dict):
+            continue
+        if pid is not None and w.get("pid") != pid:
+            continue
+        bounds = w.get("bounds") or {}
+        if float(bounds.get("width", 0) or 0) <= 0 or float(bounds.get("height", 0) or 0) <= 0:
+            continue
+        title_str = str(w.get("title") or "").strip()
+        if title_str.lower() in EXCLUDED_ACCESSORY_TITLES:
+            continue
+        if target_lower is not None:
+            w_app = str(w.get("app_name") or "").strip().lower()
+            if w_app != target_lower and target_lower not in w_app:
+                continue
+        candidates.append(w)
+
+    if not candidates:
+        desc = f"app_name={app_name!r}" if app_name else f"pid={pid}"
+        raise RuntimeError(f"No visible window found for {desc}.")
+
+    def _rank(w: dict[str, Any]) -> tuple[int, int, int, int, int, int]:
+        w_app = str(w.get("app_name") or "").strip().lower()
+        exact_app = 0 if (target_lower is None or w_app == target_lower) else 1
+        on_screen = 0 if w.get("is_on_screen") else 1
+        on_space = 0 if w.get("on_current_space") else 1
+        layer_val = 0 if w.get("layer", 0) == 0 else 1
+        has_title = 0 if str(w.get("title") or "").strip() else 1
+        z_raw = w.get("z_index")
+        # Higher z_index = nearer front -> negate for min()
+        z_val = -int(z_raw) if isinstance(z_raw, (int, float)) else 999999
+        return (exact_app, on_screen, on_space, layer_val, has_title, z_val)
+
+    best = min(candidates, key=_rank)
+    res_pid = int(best["pid"])
+    res_wid = int(best["window_id"])
+    raw_title = best.get("title")
+    res_title = str(raw_title).strip() if raw_title else None
+    return res_pid, res_wid, (res_title or None)
 
 
 def resolve_target_window_info(
@@ -208,7 +384,7 @@ def resolve_target_window_info(
     cua_driver_path: str = "cua-driver",
     timeout_s: float = 5.0,
 ) -> tuple[int, int, str | None]:
-    """Resolve `(pid, window_id, window_title)` from explicit IDs or by looking up the frontmost window via `list_windows`."""
+    """Resolve `(pid, window_id, window_title)` synchronously via `cua-driver` CLI."""
     if pid is not None and window_id is not None:
         return pid, window_id, None
 
@@ -238,44 +414,39 @@ def resolve_target_window_info(
     if not isinstance(windows, list):
         raise RuntimeError("cua-driver list_windows returned unexpected structure.")
 
-    candidates: list[dict[str, Any]] = []
-    target_lower = app_name.strip().lower() if app_name else None
+    return select_best_window(windows, pid=pid, app_name=app_name)
 
-    for w in windows:
-        if not isinstance(w, dict):
-            continue
-        if pid is not None and w.get("pid") != pid:
-            continue
-        bounds = w.get("bounds") or {}
-        if float(bounds.get("width", 0) or 0) <= 0 or float(bounds.get("height", 0) or 0) <= 0:
-            continue
-        if target_lower is not None:
-            w_app = str(w.get("app_name") or "").strip().lower()
-            if w_app != target_lower and target_lower not in w_app:
-                continue
-        candidates.append(w)
 
-    if not candidates:
-        desc = f"app_name={app_name!r}" if app_name else f"pid={pid}"
-        raise RuntimeError(f"No visible window found for {desc}.")
+async def resolve_target_window_info_async(
+    *,
+    client: CuaDriverClient,
+    pid: int | None = None,
+    window_id: int | None = None,
+    app_name: str | None = None,
+    timeout_s: float = 5.0,
+) -> tuple[int, int, str | None]:
+    """Resolve `(pid, window_id, window_title)` over persistent `cua-driver` MCP client."""
+    if pid is not None and window_id is not None:
+        return pid, window_id, None
 
-    def _rank(w: dict[str, Any]) -> tuple[int, int, int, int, int, int]:
-        w_app = str(w.get("app_name") or "").strip().lower()
-        exact_app = 0 if (target_lower is None or w_app == target_lower) else 1
-        on_screen = 0 if w.get("is_on_screen") else 1
-        on_space = 0 if w.get("on_current_space") else 1
-        layer_val = 0 if w.get("layer", 0) == 0 else 1
-        has_title = 0 if str(w.get("title") or "").strip() else 1
-        z_raw = w.get("z_index")
-        z_val = int(z_raw) if isinstance(z_raw, (int, float)) else 999999
-        return (exact_app, on_screen, on_space, layer_val, has_title, z_val)
+    if pid is None and not app_name:
+        raise ValueError("Provide either (pid and window_id), pid, or app_name.")
 
-    best = min(candidates, key=_rank)
-    res_pid = int(best["pid"])
-    res_wid = int(best["window_id"])
-    raw_title = best.get("title")
-    res_title = str(raw_title).strip() if raw_title else None
-    return res_pid, res_wid, (res_title or None)
+    payload: dict[str, Any] = {}
+    if pid is not None:
+        payload["pid"] = pid
+
+    is_err, parsed, raw_text, _ = await client.call_tool(
+        "list_windows", payload, timeout_s=timeout_s
+    )
+    if is_err:
+        raise RuntimeError(f"cua-driver list_windows failed: {raw_text}")
+
+    windows = parsed.get("windows") if isinstance(parsed, dict) else None
+    if not isinstance(windows, list):
+        raise RuntimeError("cua-driver list_windows returned unexpected structure.")
+
+    return select_best_window(windows, pid=pid, app_name=app_name)
 
 
 def resolve_target_window(
@@ -307,12 +478,7 @@ def capture_window_screenshot(
     cua_driver_path: str = "cua-driver",
     timeout_s: float = 10.0,
 ) -> tuple[Path, int]:
-    """Capture a single window screenshot via the running `cua-driver` daemon.
-
-    Uses `include_accessibility_tree=False`, `display_only=True`, and an isolated
-    session (`_decisions_capture`) so the caller's AX snapshots and element_tokens
-    are never invalidated.
-    """
+    """Capture a single window screenshot synchronously via `cua-driver` CLI."""
     target_path = Path(out_file).expanduser()
     target_path.parent.mkdir(parents=True, exist_ok=True)
     max_dim = RESOLUTION_MAX_WIDTH.get(resolution, 1024)
@@ -351,6 +517,51 @@ def capture_window_screenshot(
     return target_path, capture_ms
 
 
+async def capture_window_screenshot_async(
+    *,
+    client: CuaDriverClient,
+    pid: int,
+    window_id: int,
+    out_file: str | Path = "/tmp/cua_decisions_capture.jpg",
+    resolution: Literal["low", "medium", "high"] = "low",
+    quality: int = 82,
+    timeout_s: float = 10.0,
+) -> tuple[Path, int]:
+    """Capture a single window screenshot over the persistent `cua-driver` MCP client."""
+    target_path = Path(out_file).expanduser()
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    max_dim = RESOLUTION_MAX_WIDTH.get(resolution, 1024)
+
+    payload: dict[str, Any] = {
+        "pid": pid,
+        "window_id": window_id,
+        "include_accessibility_tree": False,
+        "display_only": True,
+        "screenshot_format": "jpeg",
+        "screenshot_quality": quality,
+        "max_dimension": max_dim,
+        "screenshot_out_file": str(target_path),
+    }
+    # Omit `session` so persistent MCP uses its private isolated transport session
+    # and CLI fallback uses a disposable implicit lease (never collides with ended labels,
+    # and `display_only=True` + `include_accessibility_tree=False` never invalidates tokens).
+    is_err, _, raw_text, capture_ms = await client.call_tool(
+        "get_window_state", payload, timeout_s=timeout_s
+    )
+
+    if is_err:
+        raise RuntimeError(
+            f"cua-driver capture failed for pid={pid} window_id={window_id}: {raw_text}"
+        )
+
+    if not target_path.is_file() or target_path.stat().st_size == 0:
+        raise RuntimeError(
+            f"cua-driver returned ok but did not write screenshot to {target_path}."
+        )
+
+    return target_path, capture_ms
+
+
 def load_and_encode_image_with_size(
     image_path: str | Path,
     resolution: Literal["low", "medium", "high"] = "low",
@@ -358,10 +569,6 @@ def load_and_encode_image_with_size(
 ) -> tuple[bytes, int, int]:
     """Load an image file, downscale for the target resolution tier, JPEG-encode,
     and return `(jpeg_bytes, original_width, original_height)`.
-
-    Fast path: if the file is already an RGB/L JPEG within the tier's max width and size
-    budget (e.g. written directly by `cua-driver` with `screenshot_format="jpeg"`), return
-    the raw bytes without decoding or re-encoding pixels.
     """
     path = Path(image_path).expanduser()
     if not path.is_file():
@@ -411,10 +618,7 @@ def extract_expected_noul(
     questions: dict[str, dict[str, Any]],
     expected_noul: dict[str, bool] | None = None,
 ) -> dict[str, bool]:
-    """Merge inline `expected` flags inside question dicts with explicit `expected_noul`.
-
-    Explicit `expected_noul` entries take precedence over inline `expected`.
-    """
+    """Merge inline `expected` flags inside question dicts with explicit `expected_noul`."""
     merged: dict[str, bool] = {}
     for qid, q in questions.items():
         if isinstance(q, dict) and isinstance(q.get("expected"), bool):
@@ -427,18 +631,20 @@ def extract_expected_noul(
 def normalize_decision_questions(
     questions: dict[str, dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
-    """Normalize caller-provided question dicts into Gemini Decisions API format.
-
-    Accepts canonical `{"type": "noul"|"choice"|"score", "instructions": "...", "criteria": ...}`
-    as well as shorthand `{"question": "...", "true_description": "...", "false_description": "..."}`
-    and optional inline `{"expected": false}` (stripped before API submission).
-    """
+    """Normalize caller-provided question dicts into Gemini Decisions API format."""
     needs_norm = any(
         "type" not in q
         or ("instructions" not in q and "question" in q)
         or "true_description" in q
         or "false_description" in q
         or "expected" in q
+        or "scale" in q
+        or "labels" in q
+        or "min_score" in q
+        or "max_score" in q
+        or "min" in q
+        or "max" in q
+        or (q.get("type") == "score" and not q.get("criteria"))
         for q in questions.values()
     )
     if not needs_norm:
@@ -451,7 +657,6 @@ def normalize_decision_questions(
         if "instructions" not in q and "question" in q:
             q["instructions"] = q.pop("question")
 
-        # Normalize common LLM shorthands for score questions
         scale_or_labels = q.pop("scale", None) or q.pop("labels", None)
         if "criteria" not in q and isinstance(scale_or_labels, list) and scale_or_labels:
             q["criteria"] = [str(item) for item in scale_or_labels]
@@ -646,7 +851,7 @@ def evaluate_answers(
 
 
 class DecisionEngine:
-    """Wrapper for Gemini Decisions API (`gemini-decision-2` on `v1beta`)."""
+    """Sync + Async wrapper for Gemini Decisions API (`gemini-decision-2` on `v1beta`)."""
 
     def __init__(
         self,
@@ -669,6 +874,13 @@ class DecisionEngine:
             )
         return self._client
 
+    def warmup(self) -> bool:
+        """Eagerly instantiate the underlying genai.Client if an API key is configured."""
+        if not self.config.gemini_api_key:
+            return False
+        _ = self.client
+        return True
+
     def build_image_input(
         self,
         jpeg_bytes: bytes,
@@ -676,11 +888,7 @@ class DecisionEngine:
         text_context: str | None = None,
         before_jpeg_bytes: bytes | None = None,
     ) -> list[dict[str, Any]]:
-        """Encode JPEG bytes as inline base64 image block(s) (plus optional text context).
-
-        When `before_jpeg_bytes` is provided, emits explicitly labeled BEFORE and AFTER
-        screenshot blocks for stateless 1-step visual comparison.
-        """
+        """Encode JPEG bytes as inline base64 image block(s) (plus optional text context)."""
         after_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
         if before_jpeg_bytes:
             before_b64 = base64.b64encode(before_jpeg_bytes).decode("ascii")
@@ -713,6 +921,8 @@ class DecisionEngine:
             blocks.append({"type": "text", "text": text_context})
         return blocks
 
+    # --- Sync API (kept for direct callers & tests) ---
+
     def evaluate_image(
         self,
         jpeg_bytes: bytes,
@@ -728,7 +938,7 @@ class DecisionEngine:
         image_size: tuple[int, int] | None = None,
         before_jpeg_bytes: bytes | None = None,
     ) -> DecisionCallResult:
-        """Send an image (or before/after pair + optional text context) + questions to gemini-decision-2."""
+        """Send an image (or before/after pair) + questions to gemini-decision-2 synchronously."""
         input_blocks = self.build_image_input(
             jpeg_bytes=jpeg_bytes,
             resolution=resolution,
@@ -759,7 +969,7 @@ class DecisionEngine:
         escalated: bool = False,
         source_tool: str | None = None,
     ) -> DecisionCallResult:
-        """Send text context (e.g. cua-driver AX tree) + questions to gemini-decision-2."""
+        """Send text context + questions to gemini-decision-2 synchronously."""
         if not text.strip():
             raise ValueError("Text input must not be empty.")
         return self._call_decisions(
@@ -772,6 +982,108 @@ class DecisionEngine:
             is_retry=False,
             escalated=escalated,
             source_tool=source_tool,
+        )
+
+    # --- Native Async API (used by async MCP tools for true concurrency) ---
+
+    async def evaluate_image_async(
+        self,
+        jpeg_bytes: bytes,
+        questions: dict[str, dict[str, Any]],
+        resolution: Literal["low", "medium", "high"] = "low",
+        text_context: str | None = None,
+        expected_noul: dict[str, bool] | None = None,
+        threshold: float | None = None,
+        log_usage: bool = True,
+        is_retry: bool = False,
+        escalated: bool = False,
+        source_tool: str | None = None,
+        image_size: tuple[int, int] | None = None,
+        before_jpeg_bytes: bytes | None = None,
+    ) -> DecisionCallResult:
+        """Send an image (or before/after pair) + questions to gemini-decision-2 asynchronously."""
+        input_blocks = self.build_image_input(
+            jpeg_bytes=jpeg_bytes,
+            resolution=resolution,
+            text_context=text_context,
+            before_jpeg_bytes=before_jpeg_bytes,
+        )
+        return await self._call_decisions_async(
+            input_blocks=input_blocks,
+            questions=questions,
+            resolution_label=resolution,
+            expected_noul=expected_noul,
+            threshold=threshold,
+            log_usage=log_usage,
+            is_retry=is_retry,
+            escalated=escalated,
+            source_tool=source_tool,
+            image_size=image_size,
+            image_count=2 if before_jpeg_bytes else 1,
+        )
+
+    async def evaluate_text_async(
+        self,
+        text: str,
+        questions: dict[str, dict[str, Any]],
+        expected_noul: dict[str, bool] | None = None,
+        threshold: float | None = None,
+        log_usage: bool = True,
+        escalated: bool = False,
+        source_tool: str | None = None,
+    ) -> DecisionCallResult:
+        """Send text context + questions to gemini-decision-2 asynchronously."""
+        if not text.strip():
+            raise ValueError("Text input must not be empty.")
+        return await self._call_decisions_async(
+            input_blocks=[{"type": "text", "text": text}],
+            questions=questions,
+            resolution_label="text",
+            expected_noul=expected_noul,
+            threshold=threshold,
+            log_usage=log_usage,
+            is_retry=False,
+            escalated=escalated,
+            source_tool=source_tool,
+        )
+
+    async def evaluate_guardrail_async(
+        self,
+        action_text: str,
+        *,
+        source_tool: str = "run_and_decide:guardrail",
+    ) -> GuardrailCheckResult:
+        """Inline pre-execution safety check using `gemini-decision-2` (0 extra LLM turns)."""
+        call_res = await self.evaluate_text_async(
+            text=action_text,
+            questions=DEFAULT_GUARDRAIL_QUESTIONS,
+            log_usage=False,
+            source_tool=source_tool,
+        )
+        ans = call_res.answers.get("risk")
+        score = ans.score if (ans and ans.score is not None) else 0.0
+        confidence = ans.confidence if ans else 0.0
+        ev = evaluate_score(
+            score=score,
+            confidence=confidence,
+            limit=self.config.destructive_score_limit,
+        )
+        self.record_usage(
+            resolution="text",
+            questions=DEFAULT_GUARDRAIL_QUESTIONS,
+            latency_ms=call_res.latency_ms,
+            input_tokens=call_res.input_tokens,
+            is_retry=False,
+            escalated=not ev.safe,
+            source_tool=source_tool,
+        )
+        return GuardrailCheckResult(
+            safe=ev.safe,
+            score=ev.score,
+            limit=ev.limit,
+            reason=ev.reason,
+            latency_ms=call_res.latency_ms,
+            input_tokens=call_res.input_tokens,
         )
 
     def record_usage(
@@ -832,7 +1144,90 @@ class DecisionEngine:
             questions=normalized_questions,
         )
         latency_ms = int((time.perf_counter() - start) * 1000)
+        return self._finalize_response(
+            response=response,
+            latency_ms=latency_ms,
+            merged_expected=merged_expected,
+            normalized_questions=normalized_questions,
+            resolution_label=resolution_label,
+            threshold=threshold,
+            log_usage=log_usage,
+            is_retry=is_retry,
+            escalated=escalated,
+            source_tool=source_tool,
+            image_size=image_size,
+            image_count=image_count,
+        )
 
+    async def _call_decisions_async(
+        self,
+        *,
+        input_blocks: list[dict[str, Any]],
+        questions: dict[str, dict[str, Any]],
+        resolution_label: str,
+        expected_noul: dict[str, bool] | None,
+        threshold: float | None,
+        log_usage: bool = True,
+        is_retry: bool = False,
+        escalated: bool = False,
+        source_tool: str | None = None,
+        image_size: tuple[int, int] | None = None,
+        image_count: int = 1,
+    ) -> DecisionCallResult:
+        if not questions:
+            raise ValueError("At least one decision question must be provided.")
+
+        merged_expected = extract_expected_noul(questions, expected_noul)
+        normalized_questions = normalize_decision_questions(questions)
+
+        start = time.perf_counter()
+        aio_decisions = getattr(getattr(self.client, "aio", None), "decisions", None)
+        aio_create = getattr(aio_decisions, "create", None)
+        if aio_create is not None and asyncio.iscoroutinefunction(aio_create):
+            response = await aio_create(
+                model=self.config.decision_model,
+                input=input_blocks,
+                questions=normalized_questions,
+            )
+        else:
+            response = await asyncio.to_thread(
+                self.client.decisions.create,
+                model=self.config.decision_model,
+                input=input_blocks,
+                questions=normalized_questions,
+            )
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        return self._finalize_response(
+            response=response,
+            latency_ms=latency_ms,
+            merged_expected=merged_expected,
+            normalized_questions=normalized_questions,
+            resolution_label=resolution_label,
+            threshold=threshold,
+            log_usage=log_usage,
+            is_retry=is_retry,
+            escalated=escalated,
+            source_tool=source_tool,
+            image_size=image_size,
+            image_count=image_count,
+        )
+
+    def _finalize_response(
+        self,
+        *,
+        response: Any,
+        latency_ms: int,
+        merged_expected: dict[str, bool],
+        normalized_questions: dict[str, dict[str, Any]],
+        resolution_label: str,
+        threshold: float | None,
+        log_usage: bool,
+        is_retry: bool,
+        escalated: bool,
+        source_tool: str | None,
+        image_size: tuple[int, int] | None,
+        image_count: int,
+    ) -> DecisionCallResult:
         thresh = (
             threshold
             if threshold is not None
@@ -940,3 +1335,113 @@ class DecisionEngine:
                 logger.warning("Unknown answer type for '%s': %r", qid, ans_type)
 
         return parsed
+
+
+# --- Decisions-Guided Recovery & AX-Choice Grounding ---
+
+
+async def attempt_auto_recovery_async(
+    *,
+    cua_client: CuaDriverClient,
+    engine: DecisionEngine,
+    cfg: CuaConfig,
+    pid: int,
+    window_id: int,
+    failure_reason: str,
+    confidence_threshold: float,
+    session: str | None = None,
+) -> tuple[bool, str | None]:
+    """1-step local Sense -> Decide (`choice`) -> Act micro-loop to dismiss blocking modals/sheets.
+
+    Runs entirely inside the MCP gateway (0 main-LLM turns). Returns `(acted, chosen_label)`.
+    """
+    list_script = (
+        f"const app = await cua.getApp({{ pid: {int(pid)}, windowId: {int(window_id)} }});\n"
+        "const btns = await app.query({ role: 'button' });\n"
+        "const out = [], seen = new Set();\n"
+        "for (const b of btns) {\n"
+        "  const lbl = ui.text(b);\n"
+        "  if (!lbl || seen.has(lbl) || !b.element_token) continue;\n"
+        "  seen.add(lbl);\n"
+        "  out.push({ token: b.element_token, label: lbl, role: b.role || 'button' });\n"
+        "  if (out.length >= 12) break;\n"
+        "}\n"
+        "return out;"
+    )
+    eff_session = session if session else (None if cua_client.is_connected else f"_decisions_rec_{int(time.time() * 1000)}")
+    probe = await run_cua_script_async(
+        script=list_script,
+        client=cua_client,
+        max_calls=10,
+        timeout_ms=5000,
+        session=eff_session,
+        inject_prelude=True,
+    )
+    if not probe.ok or not isinstance(probe.value, list) or not probe.value:
+        return False, None
+
+    candidates: list[dict[str, Any]] = [
+        c for c in probe.value if isinstance(c, dict) and c.get("token") and c.get("label")
+    ]
+    if not candidates:
+        return False, None
+
+    criteria: dict[str, str] = {
+        f"e{i:02d}": f"Click button: {c['label']}"
+        for i, c in enumerate(candidates)
+    }
+    criteria[CATCH_ALL_KEY] = "None of these buttons safely resolves the issue or dismisses a blocking modal."
+
+    choice_q = {
+        "recover": {
+            "type": "choice",
+            "instructions": (
+                f"Visual verification failed ({failure_reason}). "
+                "Pick ONE button ONLY if clicking it clearly dismisses a blocking modal, "
+                "save/open dialog, cookie banner, or alert. Otherwise choose z_other."
+            ),
+            "criteria": criteria,
+        }
+    }
+    ax_summary = "\n".join(f"- e{i:02d}: [{c['role']}] {c['label']}" for i, c in enumerate(candidates))
+    dec = await engine.evaluate_text_async(
+        text=f"Visible buttons in target window:\n{ax_summary}",
+        questions=choice_q,
+        threshold=confidence_threshold,
+        log_usage=True,
+        source_tool="run_and_decide:auto_recover",
+    )
+    ans = dec.answers.get("recover")
+    if ans is None or ans.type != "choice":
+        return False, None
+
+    ev = evaluate_choice(
+        choice=ans.choice or CATCH_ALL_KEY,
+        confidence=ans.confidence,
+        probabilities=ans.probabilities or {},
+        threshold=confidence_threshold,
+        margin_threshold=cfg.choice_margin_threshold,
+    )
+    if not ev.accepted:
+        return False, None
+
+    idx = int(ev.choice[1:]) if ev.choice.startswith("e") and ev.choice[1:].isdigit() else -1
+    if idx < 0 or idx >= len(candidates):
+        return False, None
+
+    chosen = candidates[idx]
+    click_script = (
+        f"const app = await cua.getApp({{ pid: {int(pid)}, windowId: {int(window_id)} }});\n"
+        f"await app.click({json.dumps(chosen['token'])});\n"
+        "await cua.sleep(200);\n"
+        "return true;"
+    )
+    act_res = await run_cua_script_async(
+        script=click_script,
+        client=cua_client,
+        max_calls=10,
+        timeout_ms=5000,
+        session=eff_session,
+        inject_prelude=False,
+    )
+    return act_res.ok, str(chosen["label"])
