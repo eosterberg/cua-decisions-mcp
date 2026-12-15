@@ -1,9 +1,10 @@
-"""Minimal FastMCP stdio server wrapping the Gemini Decisions API (gemini-decision-1).
+"""Minimal FastMCP stdio server wrapping the Gemini Decisions API (gemini-decision-2 / gemini-decision-1).
 
 Designed to pair with `cua-driver`: `cua-driver` handles all macOS UI control and
 writes screenshots to disk via `screenshot_out_file`, while this server evaluates
-screenshots or AX text with `gemini-decision-1` so the main agent saves vision tokens
-and minimizes LLM round-trips (including `run_and_decide` for 1-round execute + verify).
+screenshots or AX text with the configured Decisions model (`CUA_DECISION_MODEL`,
+default `gemini-decision-2`) so the main agent saves vision tokens and minimizes
+LLM round-trips (including `run_and_decide` for 1-round execute + verify).
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 import logging
 import sys
 import time
+from dataclasses import replace
 from typing import Any, Literal
 
 try:
@@ -49,9 +51,20 @@ def configure_stderr_logging() -> None:
 
 def _get_engine(cfg: CuaConfig) -> DecisionEngine:
     global _ENGINE
-    if _ENGINE is None or _ENGINE.config.gemini_api_key != cfg.gemini_api_key:
+    if _ENGINE is None or _ENGINE.config != cfg:
         _ENGINE = DecisionEngine(config=cfg)
     return _ENGINE
+
+
+def _with_model_override(cfg: CuaConfig, model: str | None) -> CuaConfig:
+    if not model or not model.strip():
+        return cfg
+    cleaned = model.strip()
+    if cleaned.startswith("models/"):
+        cleaned = cleaned[len("models/") :]
+    if not cleaned or cleaned == cfg.decision_model:
+        return cfg
+    return replace(cfg, decision_model=cleaned)
 
 
 def _evaluate_image_file_with_retry(
@@ -164,9 +177,10 @@ def _capture_and_evaluate(
     auto_retry_medium: bool,
     out_file: str,
     source_tool: str,
+    model: str | None = None,
 ) -> DecisionResult:
     """Resolve target window, capture once (at medium if low+auto_retry), and evaluate via Decisions API."""
-    cfg = load_config()
+    cfg = _with_model_override(load_config(), model)
     engine = _get_engine(cfg)
     captured_path_str: str | None = None
     total_capture_ms = 0
@@ -224,6 +238,7 @@ def _capture_and_evaluate(
             passed=False,
             escalate_to_vision=True,
             escalation_reason=f"Capture/Decision error: {exc}",
+            model=cfg.decision_model,
             resolution_used=resolution,
             capture_latency_ms=total_capture_ms,
             image_path=captured_path_str,
@@ -236,6 +251,7 @@ def _capture_and_evaluate(
         passed=passed,
         escalate_to_vision=not passed,
         escalation_reason=reason,
+        model=cfg.decision_model,
         answers=answers,
         resolution_used=resolution_used,
         latency_ms=total_latency,
@@ -280,9 +296,10 @@ def run_and_decide(
     timeout_ms: int = 30000,
     session: str | None = None,
     out_file: str = "/tmp/cua_decisions_capture.jpg",
+    model: str | None = None,
 ) -> RunAndDecideResult:
     """Kör ett `cua-driver:run_script` (JavaScript) OCH verifiera resultatet visuellt med
-    Gemini Decisions API (`gemini-decision-1`) i ETT enda MCP-anrop (1 LLM-runda totalt).
+    Gemini Decisions API (`CUA_DECISION_MODEL`, standard `gemini-decision-2`) i ETT enda MCP-anrop (1 LLM-runda totalt).
 
     Målfönstret för skärmdumpen löses automatiskt i följande ordning:
     1. Explicita `pid` + `window_id`-parametrar
@@ -365,6 +382,7 @@ def run_and_decide(
         auto_retry_medium=auto_retry_medium,
         out_file=out_file,
         source_tool="run_and_decide",
+        model=model,
     )
 
     return RunAndDecideResult(
@@ -390,10 +408,11 @@ def capture_and_decide(
     confidence_threshold: float = 0.85,
     auto_retry_medium: bool = True,
     out_file: str = "/tmp/cua_decisions_capture.jpg",
+    model: str | None = None,
 ) -> DecisionResult:
     """Ta en fönsterskärmdump via `cua-driver` (i bakgrunden, `display_only=True`, utan att
     invalidera agentens `element_token`s) och utvärdera den direkt med Gemini Decisions API
-    (`gemini-decision-1`) i ETT enda MCP-anrop.
+    (`CUA_DECISION_MODEL`, standard `gemini-decision-2`) i ETT enda MCP-anrop.
 
     Ange antingen `(pid, window_id)` eller `app_name` (t.ex. `"Safari"`, `"Finder"`, `"TextEdit"`).
     Ställ flera frågor parallellt i `questions` (delad bild debiteras bara en gång):
@@ -415,6 +434,7 @@ def capture_and_decide(
         auto_retry_medium=auto_retry_medium,
         out_file=out_file,
         source_tool="capture_and_decide",
+        model=model,
     )
 
 
@@ -427,14 +447,15 @@ def decide_on_image(
     resolution: Literal["low", "medium", "high"] = "low",
     confidence_threshold: float = 0.85,
     auto_retry_medium: bool = True,
+    model: str | None = None,
 ) -> DecisionResult:
     """Utvärdera en redan sparad skärmdump (t.ex. från cua-driver `screenshot_out_file`) med
-    Gemini Decisions API (`gemini-decision-1`) utan att skicka bilden till huvudmodellen.
+    Gemini Decisions API (`CUA_DECISION_MODEL`, standard `gemini-decision-2`) utan att skicka bilden till huvudmodellen.
 
     Tips: Om du inte redan har skärmdumpen på disk, använd `capture_and_decide` eller
     `run_and_decide` i stället för att spara LLM-rundor.
     """
-    cfg = load_config()
+    cfg = _with_model_override(load_config(), model)
     engine = _get_engine(cfg)
 
     try:
@@ -464,6 +485,7 @@ def decide_on_image(
             passed=False,
             escalate_to_vision=True,
             escalation_reason=f"Decision error: {exc}",
+            model=cfg.decision_model,
             resolution_used=resolution,
             image_path=image_path,
         )
@@ -472,6 +494,7 @@ def decide_on_image(
         passed=passed,
         escalate_to_vision=not passed,
         escalation_reason=reason,
+        model=cfg.decision_model,
         answers=answers,
         resolution_used=resolution_used,
         latency_ms=total_latency,
@@ -487,14 +510,15 @@ def decide_on_text(
     questions: dict[str, dict[str, Any]],
     expected_noul: dict[str, bool] | None = None,
     confidence_threshold: float = 0.85,
+    model: str | None = None,
 ) -> DecisionResult:
     """Utvärdera text eller ett kompakt AX-träd från `cua-driver` med Gemini Decisions API
-    (`gemini-decision-1`) utan skärmdump.
+    (`CUA_DECISION_MODEL`, standard `gemini-decision-2`) utan skärmdump.
 
     Bra för att klassificera tillstånd (`noul`), välja alternativ (`choice`) eller riskbedöma (`score`).
     Exempel `score`: `{"risk": {"type": "score", "instructions": "Rate risk", "criteria": ["1: Safe", "2: Low", "3: Medium", "4: High", "5: Destructive"]}}`
     """
-    cfg = load_config()
+    cfg = _with_model_override(load_config(), model)
     engine = _get_engine(cfg)
 
     try:
@@ -530,6 +554,7 @@ def decide_on_text(
             passed=False,
             escalate_to_vision=True,
             escalation_reason=f"Decision error: {exc}",
+            model=cfg.decision_model,
             resolution_used="text",
         )
 
@@ -537,6 +562,7 @@ def decide_on_text(
         passed=passed,
         escalate_to_vision=not passed,
         escalation_reason=reason,
+        model=cfg.decision_model,
         answers=call_res.answers,
         resolution_used="text",
         latency_ms=call_res.latency_ms,

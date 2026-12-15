@@ -1,6 +1,6 @@
 # cua-decisions-mcp
 
-Minimal MCP server pairing **`cua-driver`** with the **Gemini Decisions API (`gemini-decision-1`)** for fast, low-cost macOS/desktop UI verification, classification, and safety guardrails without sending screenshots into the main LLM's context window.
+Minimal MCP server pairing **`cua-driver`** with the **Gemini Decisions API (`gemini-decision-2` / `gemini-decision-1`)** for fast, low-cost macOS/desktop UI verification, classification, and safety guardrails without sending screenshots into the main LLM's context window.
 
 ## Benchmark: `cua-decisions-mcp` vs. `cua-driver` only
 
@@ -22,7 +22,7 @@ Tests were run in **Antigravity**. In the test run, **Gemini 4 Hydrogen on low e
 
 ## Tools
 
-- `run_and_decide` — Execute a `cua-driver` JS `run_script` flow, capture the target window, and verify state via `gemini-decision-1` in a single MCP round-trip.
+- `run_and_decide` — Execute a `cua-driver` JS `run_script` flow, capture the target window, and verify state via the configured Decisions model (`gemini-decision-2` by default) in a single MCP round-trip.
 - `capture_and_decide` — Capture a desktop window via `cua-driver` and evaluate `noul` / `choice` / `score` questions.
 - `decide_on_image` — Evaluate an already-saved screenshot on disk.
 - `decide_on_text` — Evaluate text or compact Accessibility-tree snippets (e.g. `choice` routing or `score` safety guardrails) without screenshots.
@@ -33,6 +33,16 @@ Tests were run in **Antigravity**. In the test run, **Gemini 4 Hydrogen on low e
 - [`cua-driver`](https://cua.ai/docs/cua-driver) installed and running
 - Python >= 3.11 and `uv`
 - `GEMINI_API_KEY` (set in `.env` or MCP `env`)
+
+## Configuration
+
+Set environment variables in your MCP server config (`env`) or in a `.env` file in the project root (process/MCP `env` takes precedence over `.env`):
+
+- `GEMINI_API_KEY` — Paid Tier AI Studio API key
+- `CUA_DECISION_MODEL` — Decisions model to use (default: `gemini-decision-2`; also supports `gemini-decision-1`). You can also override `model` per tool call.
+- `CUA_DEFAULT_CONFIDENCE` — Default `noul`/`choice` confidence threshold (default: `0.85`)
+- `CUA_CHOICE_MARGIN` — Minimum probability margin for `choice` questions (default: `0.20`)
+- `CUA_DESTRUCTIVE_SCORE_LIMIT` — Default `score` risk threshold (default: `2.2`)
 
 ## Usage
 

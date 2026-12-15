@@ -1,7 +1,7 @@
 [project]
 name = "cua-decisions-mcp"
 version = "0.2.0"
-description = "Minimal MCP wrapper for Gemini Decisions API (gemini-decision-1) to pair with cua-driver"
+description = "Minimal MCP wrapper for Gemini Decisions API (gemini-decision-2 / gemini-decision-1) to pair with cua-driver"
 requires-python = ">=3.11"
 dependencies = [
     "mcp[cli]>=1.6.0",

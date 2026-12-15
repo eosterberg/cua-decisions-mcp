@@ -16,7 +16,7 @@ from typing import Any
 
 logger = logging.getLogger("cua_decisions_mcp.usage_stats")
 
-# Paid Tier pricing for gemini-decision-1: $0.10 per 1M input tokens, $0 output
+# Paid Tier pricing for gemini-decision-1 and gemini-decision-2: $0.10 per 1M input tokens, $0 output
 INPUT_COST_PER_1M_USD = 0.10
 
 # Conservative frontier LLM reference pricing (e.g. Gemini Pro / Claude Sonnet class)

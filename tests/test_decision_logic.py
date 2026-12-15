@@ -239,7 +239,7 @@ def test_decision_engine_evaluate_image_and_text() -> None:
     assert reason is None
 
     call_kwargs = mock_client.decisions.create.call_args.kwargs
-    assert call_kwargs["model"] == "gemini-decision-1"
+    assert call_kwargs["model"] == "gemini-decision-2"
     assert call_kwargs["input"][0]["data"] == base64.b64encode(fake_jpeg).decode("ascii")
     assert call_kwargs["questions"] is questions
 
@@ -311,10 +311,10 @@ def test_decide_on_text_works() -> None:
 
 
 def test_health_check_reports_status() -> None:
-    with patch.dict("os.environ", {"GEMINI_API_KEY": "secret"}):
+    with patch.dict("os.environ", {"GEMINI_API_KEY": "secret", "CUA_DECISION_MODEL": ""}):
         res = health_check()
     assert res.api_key_present is True
-    assert res.model == "gemini-decision-1"
+    assert res.model == "gemini-decision-2"
 
 
 def test_load_and_encode_image_jpeg_passthrough_skips_reencode(tmp_path: Path) -> None:
@@ -632,3 +632,59 @@ def test_usage_stats_estimates_llm_savings_and_groups_latest_run(tmp_path: Path)
     assert summary.latest_run_savings.est_llm_saved_tokens_direct == 1950
     assert summary.latest_run_savings.est_llm_saved_tokens_multiturn > 5000
     assert summary.latest_run_savings.est_net_cost_saved_usd > 0
+
+
+def test_decision_model_env_override_and_dotenv(tmp_path: Path) -> None:
+    from cua_decisions_mcp.config import load_config
+
+    dotenv_file = tmp_path / ".env"
+    dotenv_file.write_text(
+        '# comment\nCUA_DECISION_MODEL="gemini-decision-1"\nGEMINI_API_KEY=from-dotenv\n',
+        encoding="utf-8",
+    )
+
+    with patch.dict("os.environ", {}, clear=True):
+        cfg = load_config(dotenv_path=dotenv_file)
+        assert cfg.decision_model == "gemini-decision-1"
+        assert cfg.gemini_api_key == "from-dotenv"
+
+    # Explicit environment variables take precedence over .env
+    with patch.dict(
+        "os.environ",
+        {"CUA_DECISION_MODEL": "models/gemini-decision-2", "GEMINI_API_KEY": "from-env"},
+        clear=True,
+    ):
+        cfg = load_config(dotenv_path=dotenv_file)
+        assert cfg.decision_model == "gemini-decision-2"
+        assert cfg.gemini_api_key == "from-env"
+
+
+def test_decide_on_text_per_call_model_override_and_engine_cache() -> None:
+    from cua_decisions_mcp import server
+
+    mock_client = MagicMock()
+    mock_client.decisions.create.return_value = _mock_decision_response(
+        {"ok": SimpleNamespace(type="noul", noul=0.99, confidence=0.99)}, tokens=80
+    )
+
+    with (
+        patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}, clear=False),
+        patch("cua_decisions_mcp.decision_engine.genai.Client", return_value=mock_client),
+        patch("cua_decisions_mcp.decision_engine.record_decision_usage"),
+    ):
+        server._ENGINE = None
+        res_default = decide_on_text(
+            text="Window ready",
+            questions={"ok": {"question": "Is window ready?"}},
+        )
+        assert res_default.model == "gemini-decision-2"
+        assert mock_client.decisions.create.call_args.kwargs["model"] == "gemini-decision-2"
+
+        res_override = decide_on_text(
+            text="Window ready",
+            questions={"ok": {"question": "Is window ready?"}},
+            model="gemini-decision-1",
+        )
+        assert res_override.model == "gemini-decision-1"
+        assert mock_client.decisions.create.call_args.kwargs["model"] == "gemini-decision-1"
+        server._ENGINE = None

@@ -40,6 +40,7 @@ class DecisionResult(BaseModel):
     passed: bool
     escalate_to_vision: bool
     escalation_reason: str | None = None
+    model: str | None = None
     answers: dict[str, DecisionAnswer] = Field(default_factory=dict)
     resolution_used: Literal["low", "medium", "high", "text"] = "low"
     latency_ms: int = 0
