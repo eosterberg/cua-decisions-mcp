@@ -16,7 +16,7 @@ from typing import Any
 
 logger = logging.getLogger("cua_decisions_mcp.usage_stats")
 
-# Paid Tier pricing for gemini-decision-1 and gemini-decision-2: $0.10 per 1M input tokens, $0 output
+# Paid Tier pricing for gemini-decision-2: $0.10 per 1M input tokens, $0 output
 INPUT_COST_PER_1M_USD = 0.10
 
 # Conservative frontier LLM reference pricing (e.g. Gemini Pro / Claude Sonnet class)
@@ -63,6 +63,7 @@ def estimate_llm_tokens_saved(
     escalated: bool = False,
     image_width: int | None = None,
     image_height: int | None = None,
+    image_count: int = 1,
 ) -> tuple[int, int, int]:
     """Return (saved_input_tokens, saved_output_tokens, total_direct_saved_tokens).
 
@@ -76,7 +77,7 @@ def estimate_llm_tokens_saved(
         saved_in = max(300, input_tokens)
         saved_out = LLM_VERIFY_TURN_OUTPUT_TOKENS
     else:
-        vision_tok = estimate_llm_vision_tokens(image_width, image_height)
+        vision_tok = estimate_llm_vision_tokens(image_width, image_height) * max(1, image_count)
         saved_in = vision_tok + LLM_VERIFY_TURN_INPUT_OVERHEAD
         saved_out = LLM_VERIFY_TURN_OUTPUT_TOKENS
 
@@ -95,6 +96,7 @@ def record_decision_usage(
     source_tool: str | None = None,
     image_width: int | None = None,
     image_height: int | None = None,
+    image_count: int = 1,
     log_path: Path | None = None,
 ) -> None:
     """Append a single compact JSONL record for a Decisions API call."""
@@ -110,6 +112,7 @@ def record_decision_usage(
         escalated=escalated,
         image_width=image_width,
         image_height=image_height,
+        image_count=image_count,
     )
     record: dict[str, Any] = {
         "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -130,6 +133,8 @@ def record_decision_usage(
     if image_width and image_height:
         record["image_width"] = image_width
         record["image_height"] = image_height
+    if image_count > 1:
+        record["image_count"] = image_count
 
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -192,6 +197,7 @@ def _compute_record_savings(
                 escalated=escalated,
                 image_width=r.get("image_width"),
                 image_height=r.get("image_height"),
+                image_count=int(r.get("image_count", 1)),
             )
             r["est_llm_saved_input_tokens"] = saved_in
             r["est_llm_saved_output_tokens"] = saved_out

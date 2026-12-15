@@ -1,4 +1,4 @@
-"""Thin wrapper around google-genai v1beta Decisions API (gemini-decision-1)
+"""Thin wrapper around google-genai v1beta Decisions API (gemini-decision-2)
 with cua-driver script/window helpers, image resizing/encoding, question normalization,
 and polarity/margin/risk evaluation.
 """
@@ -646,7 +646,7 @@ def evaluate_answers(
 
 
 class DecisionEngine:
-    """Wrapper for Gemini Decisions API (`gemini-decision-1` on `v1beta`)."""
+    """Wrapper for Gemini Decisions API (`gemini-decision-2` on `v1beta`)."""
 
     def __init__(
         self,
@@ -674,17 +674,41 @@ class DecisionEngine:
         jpeg_bytes: bytes,
         resolution: Literal["low", "medium", "high"] = "low",
         text_context: str | None = None,
+        before_jpeg_bytes: bytes | None = None,
     ) -> list[dict[str, Any]]:
-        """Encode JPEG bytes as an inline base64 image block (plus optional text context)."""
-        b64_str = base64.b64encode(jpeg_bytes).decode("ascii")
-        blocks: list[dict[str, Any]] = [
-            {
-                "type": "image",
-                "data": b64_str,
-                "mime_type": "image/jpeg",
-                "resolution": resolution,
-            }
-        ]
+        """Encode JPEG bytes as inline base64 image block(s) (plus optional text context).
+
+        When `before_jpeg_bytes` is provided, emits explicitly labeled BEFORE and AFTER
+        screenshot blocks for stateless 1-step visual comparison.
+        """
+        after_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+        if before_jpeg_bytes:
+            before_b64 = base64.b64encode(before_jpeg_bytes).decode("ascii")
+            blocks: list[dict[str, Any]] = [
+                {"type": "text", "text": "Screenshot BEFORE executing the action/script:"},
+                {
+                    "type": "image",
+                    "data": before_b64,
+                    "mime_type": "image/jpeg",
+                    "resolution": resolution,
+                },
+                {"type": "text", "text": "Screenshot AFTER executing the action/script:"},
+                {
+                    "type": "image",
+                    "data": after_b64,
+                    "mime_type": "image/jpeg",
+                    "resolution": resolution,
+                },
+            ]
+        else:
+            blocks = [
+                {
+                    "type": "image",
+                    "data": after_b64,
+                    "mime_type": "image/jpeg",
+                    "resolution": resolution,
+                }
+            ]
         if text_context:
             blocks.append({"type": "text", "text": text_context})
         return blocks
@@ -702,12 +726,14 @@ class DecisionEngine:
         escalated: bool = False,
         source_tool: str | None = None,
         image_size: tuple[int, int] | None = None,
+        before_jpeg_bytes: bytes | None = None,
     ) -> DecisionCallResult:
-        """Send an image (and optional text context) + questions to gemini-decision-1."""
+        """Send an image (or before/after pair + optional text context) + questions to gemini-decision-2."""
         input_blocks = self.build_image_input(
             jpeg_bytes=jpeg_bytes,
             resolution=resolution,
             text_context=text_context,
+            before_jpeg_bytes=before_jpeg_bytes,
         )
         return self._call_decisions(
             input_blocks=input_blocks,
@@ -720,6 +746,7 @@ class DecisionEngine:
             escalated=escalated,
             source_tool=source_tool,
             image_size=image_size,
+            image_count=2 if before_jpeg_bytes else 1,
         )
 
     def evaluate_text(
@@ -732,7 +759,7 @@ class DecisionEngine:
         escalated: bool = False,
         source_tool: str | None = None,
     ) -> DecisionCallResult:
-        """Send text context (e.g. cua-driver AX tree) + questions to gemini-decision-1."""
+        """Send text context (e.g. cua-driver AX tree) + questions to gemini-decision-2."""
         if not text.strip():
             raise ValueError("Text input must not be empty.")
         return self._call_decisions(
@@ -758,6 +785,7 @@ class DecisionEngine:
         escalated: bool = False,
         source_tool: str | None = None,
         image_size: tuple[int, int] | None = None,
+        image_count: int = 1,
     ) -> None:
         """Record usage to usage.jsonl via `record_decision_usage`."""
         normalized_questions = normalize_decision_questions(questions)
@@ -773,6 +801,7 @@ class DecisionEngine:
             source_tool=source_tool,
             image_width=img_w,
             image_height=img_h,
+            image_count=image_count,
         )
 
     def _call_decisions(
@@ -788,6 +817,7 @@ class DecisionEngine:
         escalated: bool = False,
         source_tool: str | None = None,
         image_size: tuple[int, int] | None = None,
+        image_count: int = 1,
     ) -> DecisionCallResult:
         if not questions:
             raise ValueError("At least one decision question must be provided.")
@@ -828,6 +858,7 @@ class DecisionEngine:
                 source_tool=source_tool,
                 image_width=img_w,
                 image_height=img_h,
+                image_count=image_count,
             )
 
         return DecisionCallResult(

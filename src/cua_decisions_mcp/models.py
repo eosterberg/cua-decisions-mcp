@@ -48,6 +48,7 @@ class DecisionResult(BaseModel):
     input_tokens: int = 0
     estimated_llm_tokens_saved: int = 0
     image_path: str | None = None
+    before_image_path: str | None = None
     pid: int | None = None
     window_id: int | None = None
     window_title: str | None = None

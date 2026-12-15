@@ -1,10 +1,10 @@
-"""Minimal FastMCP stdio server wrapping the Gemini Decisions API (gemini-decision-2 / gemini-decision-1).
+"""Minimal FastMCP stdio server wrapping the Gemini Decisions API (gemini-decision-2).
 
 Designed to pair with `cua-driver`: `cua-driver` handles all macOS UI control and
 writes screenshots to disk via `screenshot_out_file`, while this server evaluates
-screenshots or AX text with the configured Decisions model (`CUA_DECISION_MODEL`,
-default `gemini-decision-2`) so the main agent saves vision tokens and minimizes
-LLM round-trips (including `run_and_decide` for 1-round execute + verify).
+screenshots or AX text with `gemini-decision-2` so the main agent saves vision
+tokens and minimizes LLM round-trips (including `run_and_decide` for 1-round
+execute + verify).
 """
 
 from __future__ import annotations
@@ -12,7 +12,6 @@ from __future__ import annotations
 import logging
 import sys
 import time
-from dataclasses import replace
 from typing import Any, Literal
 
 try:
@@ -56,15 +55,21 @@ def _get_engine(cfg: CuaConfig) -> DecisionEngine:
     return _ENGINE
 
 
-def _with_model_override(cfg: CuaConfig, model: str | None) -> CuaConfig:
-    if not model or not model.strip():
-        return cfg
-    cleaned = model.strip()
-    if cleaned.startswith("models/"):
-        cleaned = cleaned[len("models/") :]
-    if not cleaned or cleaned == cfg.decision_model:
-        return cfg
-    return replace(cfg, decision_model=cleaned)
+def _load_frame_pair(
+    image_path: str,
+    before_image_path: str | None,
+    resolution: Literal["low", "medium", "high"],
+) -> tuple[bytes, bytes | None, int, int]:
+    """Load and encode the target image (and optional before-image) at `resolution`."""
+    jpeg_bytes, orig_w, orig_h = load_and_encode_image_with_size(
+        image_path, resolution=resolution
+    )
+    before_bytes: bytes | None = None
+    if before_image_path:
+        before_bytes, _, _ = load_and_encode_image_with_size(
+            before_image_path, resolution=resolution
+        )
+    return jpeg_bytes, before_bytes, orig_w, orig_h
 
 
 def _evaluate_image_file_with_retry(
@@ -79,15 +84,17 @@ def _evaluate_image_file_with_retry(
     confidence_threshold: float,
     auto_retry_medium: bool,
     source_tool: str,
+    before_image_path: str | None = None,
 ) -> tuple[bool, str | None, dict[str, Any], Literal["low", "medium", "high"], int, int, int]:
-    """Evaluate a saved image file with optional in-place `medium` retry and accurate usage logging.
+    """Evaluate a saved image file (or before/after pair) with optional `medium` retry and usage logging.
 
     Returns (passed, reason, answers, resolution_used, total_latency_ms, total_tokens, est_saved_tok).
     """
-    jpeg_bytes, orig_w, orig_h = load_and_encode_image_with_size(
-        image_path, resolution=resolution
+    jpeg_bytes, before_bytes, orig_w, orig_h = _load_frame_pair(
+        image_path, before_image_path, resolution
     )
     img_size = (orig_w, orig_h)
+    image_count = 2 if before_image_path else 1
     first_res = engine.evaluate_image(
         jpeg_bytes=jpeg_bytes,
         questions=questions,
@@ -96,6 +103,7 @@ def _evaluate_image_file_with_retry(
         expected_noul=expected_noul,
         threshold=confidence_threshold,
         log_usage=False,
+        before_jpeg_bytes=before_bytes,
     )
     total_latency = first_res.latency_ms
     total_tokens = first_res.input_tokens
@@ -109,8 +117,8 @@ def _evaluate_image_file_with_retry(
     retry_res = None
     if not passed and has_uncertain and auto_retry_medium and resolution == "low":
         resolution_used = "medium"
-        jpeg_medium, orig_w, orig_h = load_and_encode_image_with_size(
-            image_path, resolution="medium"
+        jpeg_medium, before_medium, orig_w, orig_h = _load_frame_pair(
+            image_path, before_image_path, "medium"
         )
         img_size = (orig_w, orig_h)
         retry_res = engine.evaluate_image(
@@ -121,6 +129,7 @@ def _evaluate_image_file_with_retry(
             expected_noul=expected_noul,
             threshold=confidence_threshold,
             log_usage=False,
+            before_jpeg_bytes=before_medium,
         )
         final_res = retry_res
         total_latency += retry_res.latency_ms
@@ -139,6 +148,7 @@ def _evaluate_image_file_with_retry(
         escalated=escalated,
         source_tool=source_tool,
         image_size=img_size,
+        image_count=image_count,
     )
     if retry_res is not None:
         engine.record_usage(
@@ -150,6 +160,7 @@ def _evaluate_image_file_with_retry(
             escalated=escalated,
             source_tool=source_tool,
             image_size=img_size,
+            image_count=image_count,
         )
 
     _, _, est_saved = estimate_llm_tokens_saved(
@@ -159,6 +170,7 @@ def _evaluate_image_file_with_retry(
         escalated=escalated,
         image_width=orig_w,
         image_height=orig_h,
+        image_count=image_count,
     )
     return passed, reason, final_res.answers, resolution_used, total_latency, total_tokens, est_saved
 
@@ -177,13 +189,14 @@ def _capture_and_evaluate(
     auto_retry_medium: bool,
     out_file: str,
     source_tool: str,
-    model: str | None = None,
+    before_image_path: str | None = None,
+    prior_capture_ms: int = 0,
 ) -> DecisionResult:
     """Resolve target window, capture once (at medium if low+auto_retry), and evaluate via Decisions API."""
-    cfg = _with_model_override(load_config(), model)
+    cfg = load_config()
     engine = _get_engine(cfg)
     captured_path_str: str | None = None
-    total_capture_ms = 0
+    total_capture_ms = prior_capture_ms
     resolved_pid = pid
     resolved_wid = window_id
     resolved_title: str | None = window_title
@@ -210,7 +223,7 @@ def _capture_and_evaluate(
             cua_driver_path=cfg.cua_driver_path,
         )
         captured_path_str = str(captured_path)
-        total_capture_ms = cap_ms
+        total_capture_ms = prior_capture_ms + cap_ms
 
         (
             passed,
@@ -231,6 +244,7 @@ def _capture_and_evaluate(
             confidence_threshold=confidence_threshold,
             auto_retry_medium=auto_retry_medium,
             source_tool=source_tool,
+            before_image_path=before_image_path,
         )
     except Exception as exc:
         logger.exception("%s failed", source_tool)
@@ -242,6 +256,7 @@ def _capture_and_evaluate(
             resolution_used=resolution,
             capture_latency_ms=total_capture_ms,
             image_path=captured_path_str,
+            before_image_path=before_image_path,
             pid=resolved_pid,
             window_id=resolved_wid,
             window_title=resolved_title,
@@ -259,6 +274,7 @@ def _capture_and_evaluate(
         input_tokens=total_tokens,
         estimated_llm_tokens_saved=est_saved,
         image_path=captured_path_str,
+        before_image_path=before_image_path,
         pid=resolved_pid,
         window_id=resolved_wid,
         window_title=resolved_title,
@@ -296,10 +312,16 @@ def run_and_decide(
     timeout_ms: int = 30000,
     session: str | None = None,
     out_file: str = "/tmp/cua_decisions_capture.jpg",
-    model: str | None = None,
+    capture_before: bool = False,
+    before_out_file: str = "/tmp/cua_decisions_before.jpg",
 ) -> RunAndDecideResult:
     """Kör ett `cua-driver:run_script` (JavaScript) OCH verifiera resultatet visuellt med
-    Gemini Decisions API (`CUA_DECISION_MODEL`, standard `gemini-decision-2`) i ETT enda MCP-anrop (1 LLM-runda totalt).
+    Gemini Decisions API (`gemini-decision-2`) i ETT enda MCP-anrop (1 LLM-runda totalt).
+
+    Sätt `capture_before=True` för tillståndsövergångar (t.ex. scrollning, formulärinlämning,
+    UI-toggles eller spara) så tas en BEFORE-skärmdump före scriptet och skickas tillsammans
+    med AFTER-skärmdumpen för statelös visuell diff-jämförelse. Lämna `capture_before=False`
+    (standard) för statiska enbildskontroller.
 
     Målfönstret för skärmdumpen löses automatiskt i följande ordning:
     1. Explicita `pid` + `window_id`-parametrar
@@ -311,6 +333,41 @@ def run_and_decide(
     """
     t0 = time.perf_counter()
     cfg = load_config()
+    before_image_path: str | None = None
+    prior_capture_ms = 0
+
+    if capture_before:
+        if pid is not None or window_id is not None or (app_name and app_name.strip()):
+            try:
+                pre_pid, pre_wid, _ = resolve_target_window_info(
+                    pid=pid,
+                    window_id=window_id,
+                    app_name=app_name,
+                    cua_driver_path=cfg.cua_driver_path,
+                )
+                capture_res: Literal["low", "medium", "high"] = (
+                    "medium" if (resolution == "low" and auto_retry_medium) else resolution
+                )
+                before_path, prior_capture_ms = capture_window_screenshot(
+                    pid=pre_pid,
+                    window_id=pre_wid,
+                    out_file=before_out_file,
+                    resolution=capture_res,
+                    cua_driver_path=cfg.cua_driver_path,
+                )
+                before_image_path = str(before_path)
+            except Exception as exc:
+                logger.warning(
+                    "capture_before skipped (continuing with after-only verification): %s",
+                    exc,
+                )
+                before_image_path = None
+                prior_capture_ms = 0
+        else:
+            logger.warning(
+                "capture_before=True requested without pid, window_id, or app_name; "
+                "continuing with after-only verification."
+            )
 
     try:
         script_res = run_cua_script(
@@ -328,6 +385,8 @@ def run_and_decide(
             passed=False,
             escalate_to_vision=False,
             escalation_reason=f"Script execution error: {exc}",
+            capture_latency_ms=prior_capture_ms,
+            before_image_path=before_image_path,
             total_elapsed_ms=int((time.perf_counter() - t0) * 1000),
         )
 
@@ -341,6 +400,8 @@ def run_and_decide(
             passed=False,
             escalate_to_vision=False,
             escalation_reason=f"Script failed: {script_res.error}",
+            capture_latency_ms=prior_capture_ms,
+            before_image_path=before_image_path,
             total_elapsed_ms=int((time.perf_counter() - t0) * 1000),
         )
 
@@ -382,7 +443,8 @@ def run_and_decide(
         auto_retry_medium=auto_retry_medium,
         out_file=out_file,
         source_tool="run_and_decide",
-        model=model,
+        before_image_path=before_image_path,
+        prior_capture_ms=prior_capture_ms,
     )
 
     return RunAndDecideResult(
@@ -408,11 +470,10 @@ def capture_and_decide(
     confidence_threshold: float = 0.85,
     auto_retry_medium: bool = True,
     out_file: str = "/tmp/cua_decisions_capture.jpg",
-    model: str | None = None,
 ) -> DecisionResult:
     """Ta en fönsterskärmdump via `cua-driver` (i bakgrunden, `display_only=True`, utan att
     invalidera agentens `element_token`s) och utvärdera den direkt med Gemini Decisions API
-    (`CUA_DECISION_MODEL`, standard `gemini-decision-2`) i ETT enda MCP-anrop.
+    (`gemini-decision-2`) i ETT enda MCP-anrop.
 
     Ange antingen `(pid, window_id)` eller `app_name` (t.ex. `"Safari"`, `"Finder"`, `"TextEdit"`).
     Ställ flera frågor parallellt i `questions` (delad bild debiteras bara en gång):
@@ -434,7 +495,6 @@ def capture_and_decide(
         auto_retry_medium=auto_retry_medium,
         out_file=out_file,
         source_tool="capture_and_decide",
-        model=model,
     )
 
 
@@ -447,15 +507,18 @@ def decide_on_image(
     resolution: Literal["low", "medium", "high"] = "low",
     confidence_threshold: float = 0.85,
     auto_retry_medium: bool = True,
-    model: str | None = None,
+    before_image_path: str | None = None,
 ) -> DecisionResult:
     """Utvärdera en redan sparad skärmdump (t.ex. från cua-driver `screenshot_out_file`) med
-    Gemini Decisions API (`CUA_DECISION_MODEL`, standard `gemini-decision-2`) utan att skicka bilden till huvudmodellen.
+    Gemini Decisions API (`gemini-decision-2`) utan att skicka bilden till huvudmodellen.
+
+    Skicka valfritt `before_image_path` för en statelös 1-stegs visuell jämförelse mellan
+    BEFORE (`before_image_path`) och AFTER (`image_path`) i samma Decisions-anrop.
 
     Tips: Om du inte redan har skärmdumpen på disk, använd `capture_and_decide` eller
     `run_and_decide` i stället för att spara LLM-rundor.
     """
-    cfg = _with_model_override(load_config(), model)
+    cfg = load_config()
     engine = _get_engine(cfg)
 
     try:
@@ -478,6 +541,7 @@ def decide_on_image(
             confidence_threshold=confidence_threshold,
             auto_retry_medium=auto_retry_medium,
             source_tool="decide_on_image",
+            before_image_path=before_image_path,
         )
     except Exception as exc:
         logger.exception("decide_on_image failed")
@@ -488,6 +552,7 @@ def decide_on_image(
             model=cfg.decision_model,
             resolution_used=resolution,
             image_path=image_path,
+            before_image_path=before_image_path,
         )
 
     return DecisionResult(
@@ -501,6 +566,7 @@ def decide_on_image(
         input_tokens=total_tokens,
         estimated_llm_tokens_saved=est_saved,
         image_path=image_path,
+        before_image_path=before_image_path,
     )
 
 
@@ -510,15 +576,14 @@ def decide_on_text(
     questions: dict[str, dict[str, Any]],
     expected_noul: dict[str, bool] | None = None,
     confidence_threshold: float = 0.85,
-    model: str | None = None,
 ) -> DecisionResult:
     """Utvärdera text eller ett kompakt AX-träd från `cua-driver` med Gemini Decisions API
-    (`CUA_DECISION_MODEL`, standard `gemini-decision-2`) utan skärmdump.
+    (`gemini-decision-2`) utan skärmdump.
 
     Bra för att klassificera tillstånd (`noul`), välja alternativ (`choice`) eller riskbedöma (`score`).
     Exempel `score`: `{"risk": {"type": "score", "instructions": "Rate risk", "criteria": ["1: Safe", "2: Low", "3: Medium", "4: High", "5: Destructive"]}}`
     """
-    cfg = _with_model_override(load_config(), model)
+    cfg = load_config()
     engine = _get_engine(cfg)
 
     try:

@@ -311,7 +311,7 @@ def test_decide_on_text_works() -> None:
 
 
 def test_health_check_reports_status() -> None:
-    with patch.dict("os.environ", {"GEMINI_API_KEY": "secret", "CUA_DECISION_MODEL": ""}):
+    with patch.dict("os.environ", {"GEMINI_API_KEY": "secret"}):
         res = health_check()
     assert res.api_key_present is True
     assert res.model == "gemini-decision-2"
@@ -634,32 +634,34 @@ def test_usage_stats_estimates_llm_savings_and_groups_latest_run(tmp_path: Path)
     assert summary.latest_run_savings.est_net_cost_saved_usd > 0
 
 
-def test_decision_model_env_override_and_dotenv(tmp_path: Path) -> None:
+def test_dotenv_loading_and_env_precedence(tmp_path: Path) -> None:
     from cua_decisions_mcp.config import load_config
 
     dotenv_file = tmp_path / ".env"
     dotenv_file.write_text(
-        '# comment\nCUA_DECISION_MODEL="gemini-decision-1"\nGEMINI_API_KEY=from-dotenv\n',
+        '# comment\nCUA_DEFAULT_CONFIDENCE="0.90"\nGEMINI_API_KEY=from-dotenv\n',
         encoding="utf-8",
     )
 
     with patch.dict("os.environ", {}, clear=True):
         cfg = load_config(dotenv_path=dotenv_file)
-        assert cfg.decision_model == "gemini-decision-1"
+        assert cfg.decision_model == "gemini-decision-2"
+        assert cfg.default_confidence_threshold == 0.90
         assert cfg.gemini_api_key == "from-dotenv"
 
     # Explicit environment variables take precedence over .env
     with patch.dict(
         "os.environ",
-        {"CUA_DECISION_MODEL": "models/gemini-decision-2", "GEMINI_API_KEY": "from-env"},
+        {"CUA_DEFAULT_CONFIDENCE": "0.80", "GEMINI_API_KEY": "from-env"},
         clear=True,
     ):
         cfg = load_config(dotenv_path=dotenv_file)
         assert cfg.decision_model == "gemini-decision-2"
+        assert cfg.default_confidence_threshold == 0.80
         assert cfg.gemini_api_key == "from-env"
 
 
-def test_decide_on_text_per_call_model_override_and_engine_cache() -> None:
+def test_decide_on_text_uses_decision_2_and_engine_cache() -> None:
     from cua_decisions_mcp import server
 
     mock_client = MagicMock()
@@ -673,18 +675,309 @@ def test_decide_on_text_per_call_model_override_and_engine_cache() -> None:
         patch("cua_decisions_mcp.decision_engine.record_decision_usage"),
     ):
         server._ENGINE = None
-        res_default = decide_on_text(
+        res_first = decide_on_text(
             text="Window ready",
             questions={"ok": {"question": "Is window ready?"}},
         )
-        assert res_default.model == "gemini-decision-2"
+        assert res_first.model == "gemini-decision-2"
         assert mock_client.decisions.create.call_args.kwargs["model"] == "gemini-decision-2"
+        cached_engine = server._ENGINE
 
-        res_override = decide_on_text(
-            text="Window ready",
+        res_second = decide_on_text(
+            text="Window still ready",
             questions={"ok": {"question": "Is window ready?"}},
-            model="gemini-decision-1",
         )
-        assert res_override.model == "gemini-decision-1"
-        assert mock_client.decisions.create.call_args.kwargs["model"] == "gemini-decision-1"
+        assert res_second.model == "gemini-decision-2"
+        assert server._ENGINE is cached_engine
         server._ENGINE = None
+
+
+# --- 1-Step Before/After Visual Diff Tests ---
+
+
+def test_build_image_input_single_and_before_after_blocks() -> None:
+    engine = DecisionEngine(config=CuaConfig(gemini_api_key="test-key"), client=MagicMock())
+    after_bytes = b"\xff\xd8after"
+    before_bytes = b"\xff\xd8before"
+    after_b64 = base64.b64encode(after_bytes).decode("ascii")
+    before_b64 = base64.b64encode(before_bytes).decode("ascii")
+
+    single_blocks = engine.build_image_input(
+        jpeg_bytes=after_bytes,
+        resolution="low",
+        text_context="ctx",
+    )
+    assert single_blocks == [
+        {
+            "type": "image",
+            "data": after_b64,
+            "mime_type": "image/jpeg",
+            "resolution": "low",
+        },
+        {"type": "text", "text": "ctx"},
+    ]
+
+    diff_blocks = engine.build_image_input(
+        jpeg_bytes=after_bytes,
+        resolution="medium",
+        text_context="after ctx",
+        before_jpeg_bytes=before_bytes,
+    )
+    assert diff_blocks == [
+        {"type": "text", "text": "Screenshot BEFORE executing the action/script:"},
+        {
+            "type": "image",
+            "data": before_b64,
+            "mime_type": "image/jpeg",
+            "resolution": "medium",
+        },
+        {"type": "text", "text": "Screenshot AFTER executing the action/script:"},
+        {
+            "type": "image",
+            "data": after_b64,
+            "mime_type": "image/jpeg",
+            "resolution": "medium",
+        },
+        {"type": "text", "text": "after ctx"},
+    ]
+
+
+def test_run_and_decide_capture_before_passes_both_images(tmp_path: Path) -> None:
+    before_file = tmp_path / "before.jpg"
+    after_file = tmp_path / "after.jpg"
+    Image.new("RGB", (800, 600), color=(240, 240, 240)).save(before_file, format="JPEG")
+    Image.new("RGB", (800, 600), color=(20, 120, 220)).save(after_file, format="JPEG")
+
+    mock_client = MagicMock()
+    mock_client.decisions.create.return_value = _mock_decision_response(
+        {"changed": SimpleNamespace(type="noul", noul=0.97, confidence=0.97)}, tokens=520
+    )
+    engine = DecisionEngine(config=CuaConfig(gemini_api_key="test-key"), client=mock_client)
+    script_res = CuaScriptResult(
+        ok=True,
+        value={"pid": 4242, "window_id": 999},
+        elapsed_ms=210,
+        driver_calls=2,
+    )
+
+    with (
+        patch("cua_decisions_mcp.server.resolve_target_window_info", return_value=(4242, 999, "App")),
+        patch("cua_decisions_mcp.server.run_cua_script", return_value=script_res),
+        patch("cua_decisions_mcp.server._get_engine", return_value=engine),
+        patch(
+            "cua_decisions_mcp.server.capture_window_screenshot",
+            side_effect=[(before_file, 110), (after_file, 135)],
+        ) as mock_cap,
+        patch("cua_decisions_mcp.decision_engine.record_decision_usage") as mock_log,
+    ):
+        res = run_and_decide(
+            script="return {pid: 4242, window_id: 999};",
+            questions={"changed": {"question": "Did the view change?", "expected": True}},
+            app_name="App",
+            resolution="medium",
+            post_script_delay_ms=0,
+            out_file=str(after_file),
+            before_out_file=str(before_file),
+            capture_before=True,
+        )
+
+    assert res.passed is True
+    assert res.before_image_path == str(before_file)
+    assert res.image_path == str(after_file)
+    assert res.capture_latency_ms == 245
+    assert mock_cap.call_count == 2
+    sent_input = mock_client.decisions.create.call_args.kwargs["input"]
+    assert len(sent_input) == 4
+    assert sent_input[0]["text"] == "Screenshot BEFORE executing the action/script:"
+    assert sent_input[1]["data"] == base64.b64encode(before_file.read_bytes()).decode("ascii")
+    assert sent_input[2]["text"] == "Screenshot AFTER executing the action/script:"
+    assert sent_input[3]["data"] == base64.b64encode(after_file.read_bytes()).decode("ascii")
+    assert mock_log.call_args.kwargs["image_count"] == 2
+
+
+def test_run_and_decide_capture_before_retry_reencodes_without_recapture(tmp_path: Path) -> None:
+    before_file = tmp_path / "before.jpg"
+    after_file = tmp_path / "after.jpg"
+    Image.new("RGB", (1440, 900), color=(255, 255, 255)).save(before_file, format="JPEG")
+    Image.new("RGB", (1440, 900), color=(10, 20, 30)).save(after_file, format="JPEG")
+
+    mock_client = MagicMock()
+    mock_client.decisions.create.side_effect = [
+        _mock_decision_response(
+            {"changed": SimpleNamespace(type="noul", noul=0.52, confidence=0.52)}, tokens=300
+        ),
+        _mock_decision_response(
+            {"changed": SimpleNamespace(type="noul", noul=0.95, confidence=0.95)}, tokens=620
+        ),
+    ]
+    engine = DecisionEngine(config=CuaConfig(gemini_api_key="test-key"), client=mock_client)
+    script_res = CuaScriptResult(ok=True, value={"pid": 101, "window_id": 202}, elapsed_ms=100, driver_calls=1)
+
+    with (
+        patch("cua_decisions_mcp.server.resolve_target_window_info", return_value=(101, 202, "Doc")),
+        patch("cua_decisions_mcp.server.run_cua_script", return_value=script_res),
+        patch("cua_decisions_mcp.server._get_engine", return_value=engine),
+        patch(
+            "cua_decisions_mcp.server.capture_window_screenshot",
+            side_effect=[(before_file, 120), (after_file, 130)],
+        ) as mock_cap,
+        patch("cua_decisions_mcp.decision_engine.record_decision_usage") as mock_log,
+    ):
+        res = run_and_decide(
+            script="return {pid: 101, window_id: 202};",
+            questions={"changed": {"question": "Did content scroll?", "expected": True}},
+            pid=101,
+            window_id=202,
+            resolution="low",
+            auto_retry_medium=True,
+            post_script_delay_ms=0,
+            out_file=str(after_file),
+            before_out_file=str(before_file),
+            capture_before=True,
+        )
+
+    assert res.passed is True
+    assert res.resolution_used == "medium"
+    assert res.capture_latency_ms == 250
+    assert res.before_image_path == str(before_file)
+    # Single capture per phase (1 before + 1 after, both at medium) — 0 extra captures on retry!
+    assert mock_cap.call_count == 2
+    assert mock_cap.call_args_list[0].kwargs["resolution"] == "medium"
+    assert mock_cap.call_args_list[1].kwargs["resolution"] == "medium"
+    assert mock_client.decisions.create.call_count == 2
+    first_input = mock_client.decisions.create.call_args_list[0].kwargs["input"]
+    retry_input = mock_client.decisions.create.call_args_list[1].kwargs["input"]
+    assert first_input[1]["resolution"] == "low"
+    assert first_input[3]["resolution"] == "low"
+    assert retry_input[1]["resolution"] == "medium"
+    assert retry_input[3]["resolution"] == "medium"
+    assert mock_log.call_count == 2
+    assert mock_log.call_args_list[0].kwargs["image_count"] == 2
+    assert mock_log.call_args_list[1].kwargs["image_count"] == 2
+
+
+def test_run_and_decide_capture_before_graceful_fallback_and_script_failure(tmp_path: Path) -> None:
+    after_file = tmp_path / "after.jpg"
+    Image.new("RGB", (800, 600), color=(255, 255, 255)).save(after_file, format="JPEG")
+
+    mock_client = MagicMock()
+    mock_client.decisions.create.return_value = _mock_decision_response(
+        {"open": SimpleNamespace(type="noul", noul=0.98, confidence=0.98)}, tokens=310
+    )
+    engine = DecisionEngine(config=CuaConfig(gemini_api_key="test-key"), client=mock_client)
+    script_ok_res = CuaScriptResult(ok=True, value={"pid": 55, "window_id": 66}, elapsed_ms=250, driver_calls=2)
+
+    # Case 1: capture_before=True without pre-script window hint -> falls back to after-only
+    with (
+        patch("cua_decisions_mcp.server.resolve_target_window_info", return_value=(55, 66, "NewWin")),
+        patch("cua_decisions_mcp.server.run_cua_script", return_value=script_ok_res),
+        patch("cua_decisions_mcp.server._get_engine", return_value=engine),
+        patch("cua_decisions_mcp.server.capture_window_screenshot", return_value=(after_file, 100)) as mock_cap,
+        patch("cua_decisions_mcp.decision_engine.record_decision_usage"),
+    ):
+        res_no_hint = run_and_decide(
+            script="return {pid: 55, window_id: 66};",
+            questions={"open": {"question": "Window open?", "expected": True}},
+            post_script_delay_ms=0,
+            out_file=str(after_file),
+            capture_before=True,
+        )
+
+    assert res_no_hint.passed is True
+    assert res_no_hint.before_image_path is None
+    assert mock_cap.call_count == 1
+    assert len(mock_client.decisions.create.call_args.kwargs["input"]) == 1
+
+    # Case 2: app_name given, but window doesn't exist yet before script -> falls back to after-only
+    with (
+        patch(
+            "cua_decisions_mcp.server.resolve_target_window_info",
+            side_effect=[RuntimeError("No visible window found for app_name='TextEdit'."), (55, 66, "NewWin")],
+        ),
+        patch("cua_decisions_mcp.server.run_cua_script", return_value=script_ok_res),
+        patch("cua_decisions_mcp.server._get_engine", return_value=engine),
+        patch("cua_decisions_mcp.server.capture_window_screenshot", return_value=(after_file, 100)),
+        patch("cua_decisions_mcp.decision_engine.record_decision_usage"),
+    ):
+        res_missing_pre = run_and_decide(
+            script="await cua.launch('com.apple.TextEdit');",
+            questions={"open": {"question": "Window open?", "expected": True}},
+            app_name="TextEdit",
+            post_script_delay_ms=0,
+            out_file=str(after_file),
+            capture_before=True,
+        )
+
+    assert res_missing_pre.passed is True
+    assert res_missing_pre.before_image_path is None
+
+    # Case 3: script fails when capture_before=True -> still skips Decisions call
+    script_fail_res = CuaScriptResult(ok=False, elapsed_ms=90, driver_calls=1, error="boom")
+    before_file = tmp_path / "before_fail.jpg"
+    Image.new("RGB", (800, 600), color=(0, 0, 0)).save(before_file, format="JPEG")
+    mock_client.decisions.create.reset_mock()
+
+    with (
+        patch("cua_decisions_mcp.server.resolve_target_window_info", return_value=(55, 66, "Win")),
+        patch("cua_decisions_mcp.server.capture_window_screenshot", return_value=(before_file, 80)),
+        patch("cua_decisions_mcp.server.run_cua_script", return_value=script_fail_res),
+        patch("cua_decisions_mcp.server._capture_and_evaluate") as mock_eval,
+    ):
+        res_fail = run_and_decide(
+            script="throw new Error('boom');",
+            questions={"open": {"question": "Window open?", "expected": True}},
+            app_name="Win",
+            before_out_file=str(before_file),
+            capture_before=True,
+        )
+
+    assert res_fail.script_ok is False
+    assert res_fail.passed is False
+    assert res_fail.escalate_to_vision is False
+    mock_eval.assert_not_called()
+    mock_client.decisions.create.assert_not_called()
+
+
+def test_decide_on_image_before_after_and_usage_image_count(tmp_path: Path) -> None:
+    before_file = tmp_path / "before.jpg"
+    after_file = tmp_path / "after.jpg"
+    Image.new("RGB", (1024, 768), color=(255, 255, 255)).save(before_file, format="JPEG")
+    Image.new("RGB", (1024, 768), color=(0, 0, 0)).save(after_file, format="JPEG")
+
+    mock_client = MagicMock()
+    mock_client.decisions.create.return_value = _mock_decision_response(
+        {"toggled": SimpleNamespace(type="noul", noul=0.96, confidence=0.96)}, tokens=480
+    )
+    engine = DecisionEngine(config=CuaConfig(gemini_api_key="test-key"), client=mock_client)
+    usage_log = tmp_path / "usage.jsonl"
+
+    with (
+        patch("cua_decisions_mcp.server._get_engine", return_value=engine),
+        patch("cua_decisions_mcp.usage_stats.default_usage_log_path", return_value=usage_log),
+    ):
+        res = decide_on_image(
+            image_path=str(after_file),
+            before_image_path=str(before_file),
+            questions={"toggled": {"question": "Did dark mode enable?", "expected": True}},
+            resolution="low",
+        )
+
+    assert res.passed is True
+    assert res.before_image_path == str(before_file)
+    assert res.image_path == str(after_file)
+    sent_input = mock_client.decisions.create.call_args.kwargs["input"]
+    assert len(sent_input) == 4
+    assert sent_input[0]["text"] == "Screenshot BEFORE executing the action/script:"
+    assert sent_input[2]["text"] == "Screenshot AFTER executing the action/script:"
+
+    # Verify image_count=2 persisted in usage.jsonl and scales saved vision tokens
+    import json
+
+    records = [json.loads(line) for line in usage_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(records) == 1
+    assert records[0]["image_count"] == 2
+
+    _, _, saved_1 = estimate_llm_tokens_saved(resolution="low", image_width=1024, image_height=768, image_count=1)
+    _, _, saved_2 = estimate_llm_tokens_saved(resolution="low", image_width=1024, image_height=768, image_count=2)
+    assert saved_2 > saved_1
+    assert res.estimated_llm_tokens_saved == saved_2

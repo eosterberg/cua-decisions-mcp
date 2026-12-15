@@ -9,7 +9,6 @@ from pathlib import Path
 
 
 DEFAULT_DECISION_MODEL = "gemini-decision-2"
-SUPPORTED_DECISION_MODELS = ("gemini-decision-2", "gemini-decision-1")
 
 
 def _load_dotenv_file(path: Path) -> None:
@@ -73,15 +72,6 @@ def _resolve_cua_driver_path() -> str:
     return "cua-driver"
 
 
-def _get_decision_model_env() -> str:
-    raw = os.environ.get("CUA_DECISION_MODEL", "").strip()
-    if not raw:
-        return DEFAULT_DECISION_MODEL
-    if raw.startswith("models/"):
-        raw = raw[len("models/") :]
-    return raw or DEFAULT_DECISION_MODEL
-
-
 @dataclass(frozen=True)
 class CuaConfig:
     """Immutable runtime configuration loaded from environment variables."""
@@ -89,7 +79,7 @@ class CuaConfig:
     gemini_api_key: str = field(
         default_factory=lambda: os.environ.get("GEMINI_API_KEY", "").strip()
     )
-    decision_model: str = field(default_factory=_get_decision_model_env)
+    decision_model: str = DEFAULT_DECISION_MODEL
     api_version: str = "v1beta"
     cua_driver_path: str = field(default_factory=_resolve_cua_driver_path)
 
