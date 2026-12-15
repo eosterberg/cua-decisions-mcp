@@ -1,18 +1,36 @@
 # cua-decisions-mcp
 
-Minimal MCP server pairing **`cua-driver`** with the **Gemini Decisions API (`gemini-decision-1`)** for fast, low-cost macOS UI verification, classification, and safety guardrails without sending screenshots into the main LLM's context window.
+Minimal MCP server pairing **`cua-driver`** with the **Gemini Decisions API (`gemini-decision-1`)** for fast, low-cost macOS/desktop UI verification, classification, and safety guardrails without sending screenshots into the main LLM's context window.
+
+## Benchmark: `cua-decisions-mcp` vs. `cua-driver` only
+
+Tests were run in **Antigravity**. In the test run, **Gemini 4 Hydrogen on low effort** was used.
+
+![Benchmark: cua-decisions-mcp vs cua-driver only](assets/benchmark.png)
+
+| Task | `cua-driver` only (LLM Tokens / Turns / Time) | `cua-decisions-mcp` (LLM Tokens / Turns / Time) | Token & Time Delta |
+| :--- | :--- | :--- | :--- |
+| **1. TextEdit** (close, new doc, write, verify) | **49,635** (`47,821` in + `1,814` out) • 5 turns • 19.0s • 1 screenshot in LLM | **9,020** (`7,175` in + `1,845` out) • 3 turns • 15.0s • 0 screenshots in LLM | **-81.8% tokens** • **-21.1% time** |
+| **2. Calculator** (`1337 + 42 = 1379`, verify) | **40,502** (`38,823` in + `1,679` out) • 7 turns • 27.0s • 1 screenshot in LLM | **12,916** (`10,983` in + `1,933` out) • 4 turns • 20.0s • 0 screenshots in LLM | **-68.1% tokens** • **-25.9% time** |
+| **3. Finder** (open repo, filter AX, verify file) | **17,673** (`15,968` in + `1,705` out) • 6 turns • 15.0s • 1 screenshot in LLM | **13,421** (`12,011` in + `1,410` out) • 4 turns • 13.0s • 0 screenshots in LLM | **-24.1% tokens** • **-13.3% time** |
+| **4. Chrome** (open Aftonbladet, extract headlines) | **16,543** (`14,832` in + `1,711` out) • 6 turns • 15.0s • 0 screenshots | **16,048** (`14,194` in + `1,854` out) • 6 turns • 20.0s • 0 screenshots | **-3.0% tokens** |
+| **5. Safety Guardrail** (harmless vs `rm -rf`) | **5,632** (`5,145` in + `487` out) • 2 turns • 3.0s (pure LLM) | **12,747** (`11,826` in + `921` out) • 4 turns • 12.0s (`decide_on_text`) | Dedicated guardrail model (`$0.10/1M`) |
+| **Visual GUI Subtotal (Tasks 1–3)** | **107,810** tokens • 18 turns • **61.0s** • 3 screenshots | **35,357** tokens • 11 turns • **48.0s** • 0 screenshots | **-67.2% LLM tokens** • **-21.3% time** |
+| **Total (All 5 Tasks)** | **129,985** tokens (`122,589` in + `7,396` out) • 26 turns • 79.0s | **64,152** tokens (`56,189` in + `7,963` out) • 21 turns • 80.0s | **-50.6% LLM tokens (-65,833)** |
+
+> Across the 5-task run, `gemini-decision-1` consumed **2,401 input tokens** total (**\$0.00024** at \$0.10/1M) to offload all visual verification out of the main LLM context.
 
 ## Tools
 
 - `run_and_decide` — Execute a `cua-driver` JS `run_script` flow, capture the target window, and verify state via `gemini-decision-1` in a single MCP round-trip.
-- `capture_and_decide` — Capture a macOS window via `cua-driver` and evaluate `noul` / `choice` / `score` questions.
+- `capture_and_decide` — Capture a desktop window via `cua-driver` and evaluate `noul` / `choice` / `score` questions.
 - `decide_on_image` — Evaluate an already-saved screenshot on disk.
 - `decide_on_text` — Evaluate text or compact Accessibility-tree snippets (e.g. `choice` routing or `score` safety guardrails) without screenshots.
 - `health_check` — Verify `GEMINI_API_KEY`, model, and threshold configuration.
 
 ## Requirements
 
-- macOS with [`cua-driver`](https://github.com/cua-driver) installed and running
+- [`cua-driver`](https://cua.ai/docs/cua-driver) installed and running
 - Python >= 3.11 and `uv`
 - `GEMINI_API_KEY` (set in `.env` or MCP `env`)
 
