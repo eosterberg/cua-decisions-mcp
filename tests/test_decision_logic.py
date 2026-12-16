@@ -239,6 +239,31 @@ def test_run_and_decide_fails_fast_on_invalid_text_question_type() -> None:
     mock_script.assert_not_called()
 
 
+def test_run_and_decide_logs_script_error_to_debug_log(tmp_path: Path) -> None:
+    debug_log = tmp_path / "debug.log"
+    failed_res = CuaScriptResult(
+        ok=False,
+        elapsed_ms=85,
+        driver_calls=2,
+        error="(line 3, click) Element not found: Register application",
+    )
+    with (
+        patch.dict("os.environ", {"CUA_DEBUG_LOG": str(debug_log)}),
+        patch("cua_decisions_mcp.server.run_cua_script_async", new=AsyncMock(return_value=failed_res)),
+    ):
+        res = asyncio.run(
+            run_and_decide(
+                script="return true;",
+                questions=None,
+            )
+        )
+
+    assert res.script_ok is False
+    log_text = debug_log.read_text(encoding="utf-8")
+    assert "phase=script_done ok=False" in log_text
+    assert "Element not found: Register application" in log_text
+
+
 def test_js_prelude_injection_and_line_adjustment() -> None:
     combined, offset = inject_js_prelude("return await ui.frontWindow('Finder');", enabled=True)
     assert offset == JS_PRELUDE_LINES

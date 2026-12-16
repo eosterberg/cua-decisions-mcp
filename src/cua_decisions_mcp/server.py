@@ -653,10 +653,11 @@ async def _run_and_decide_impl(
             ok=script_res.ok,
             ms=script_res.elapsed_ms,
             calls=script_res.driver_calls,
+            err=(script_res.error[:350] if script_res.error else None),
         )
     except Exception as exc:
         logger.exception("run_and_decide script execution error")
-        trace_phase(trace_id, "script_exception", err=str(exc)[:180])
+        trace_phase(trace_id, "script_exception", err=str(exc)[:240])
         return RunAndDecideResult(
             script_ok=False,
             script_error=str(exc),
@@ -912,7 +913,19 @@ async def run_and_decide(
             ),
             timeout=total_timeout_s,
         )
-        trace_phase(trace_id, "done", ok=res.script_ok, passed=res.passed, ms=res.total_elapsed_ms)
+        done_reason = (
+            res.escalation_reason[:240]
+            if (not res.passed and res.escalation_reason and not res.script_error)
+            else None
+        )
+        trace_phase(
+            trace_id,
+            "done",
+            ok=res.script_ok,
+            passed=res.passed,
+            ms=res.total_elapsed_ms,
+            reason=done_reason,
+        )
         return res
     except asyncio.TimeoutError:
         elapsed = int((time.perf_counter() - t0) * 1000)
@@ -955,10 +968,12 @@ async def find_and_act(
     """
     t0 = time.perf_counter()
     cfg = load_config()
+    trace_id = f"faa-{uuid.uuid4().hex[:8]}"
     if verify_questions is not None:
         try:
             verify_questions = validate_decision_questions(verify_questions)
         except ValueError as exc:
+            trace_phase(trace_id, "invalid_questions", err=str(exc)[:180])
             return FindAndActResult(
                 acted=False,
                 passed=False,
@@ -975,6 +990,7 @@ async def find_and_act(
             client=cua_client, pid=pid, window_id=window_id, app_name=app_name
         )
     except Exception as exc:
+        trace_phase(trace_id, "window_error", err=str(exc)[:200])
         return FindAndActResult(
             acted=False,
             passed=False,
@@ -1046,6 +1062,12 @@ async def find_and_act(
         inject_prelude=True,
     )
     if not probe.ok or not isinstance(probe.value, list) or not probe.value:
+        trace_phase(
+            trace_id,
+            "probe_failed",
+            role=role_filter,
+            err=(probe.error[:350] if probe.error else "no_candidates"),
+        )
         return FindAndActResult(
             acted=False,
             passed=False,
@@ -1130,6 +1152,12 @@ async def find_and_act(
         inject_prelude=False,
     )
     if not act_res.ok:
+        trace_phase(
+            trace_id,
+            "act_failed",
+            label=str(chosen.get("label") or ""),
+            err=(act_res.error[:350] if act_res.error else "action_failed"),
+        )
         return FindAndActResult(
             acted=False,
             passed=False,
@@ -1162,6 +1190,7 @@ async def find_and_act(
             auto_retry_medium=True,
             out_file="/tmp/cua_decisions_capture.jpg",
             source_tool="find_and_act:verify",
+            trace_id=trace_id,
         )
         passed = verification.passed
         escalate = verification.escalate_to_vision
