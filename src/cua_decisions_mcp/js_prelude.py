@@ -2,10 +2,10 @@
 
 Eliminates repetitive, bug-prone LLM boilerplate (window filtering, Chrome/Electron
 ghost windows titled "Window", sharing indicators, inverted z_index sorting, O(N)
-button re-query loops, compact page inspection via `ui.pageOutline`, unlabeled
-macOS AXCloseButton / windowless app quit / Document Restoration autosave traps,
-Chrome tab closing, and TextEdit 0-window / focus races) while keeping LLM output
-tokens minimal.
+button re-query loops, stale-token-safe form filling via `ui.fillForm`, compact
+page inspection via `ui.pageOutline`, unlabeled macOS AXCloseButton / windowless
+app quit / Document Restoration autosave traps, Chrome tab closing, and TextEdit
+0-window / focus races) while keeping LLM output tokens minimal.
 """
 
 from __future__ import annotations
@@ -142,6 +142,81 @@ JS_PRELUDE = r"""const ui = {
       result.links = links;
     }
     return result;
+  },
+  async fillForm(app, fields, opts) {
+    const o = opts || {};
+    const entries = Array.isArray(fields)
+      ? fields
+      : Object.keys(fields || {}).map(k => ({ match: k, value: fields[k] }));
+    const labelOf = (el) => [el.label, el.title, el.description, el.placeholder].filter(Boolean).map(s => String(s).trim());
+    const findMatch = (els, spec) => {
+      if (spec instanceof RegExp) {
+        return els.find(el => el && el.element_token && labelOf(el).some(s => spec.test(s))) || null;
+      }
+      const needle = String(spec || "").trim().toLowerCase();
+      if (!needle) return null;
+      let exact = els.find(el => el && el.element_token && labelOf(el).some(s => s.toLowerCase() === needle));
+      if (exact) return exact;
+      return els.find(el => el && el.element_token && labelOf(el).some(s => s.toLowerCase().includes(needle))) || null;
+    };
+    const queryFresh = async (roles) => {
+      const out = [];
+      for (const role of roles) {
+        try {
+          const res = await app.query({ role });
+          if (Array.isArray(res)) for (const el of res) out.push(el);
+        } catch (_) {}
+      }
+      return out;
+    };
+    const filled = [], missing = [];
+    for (const entry of entries) {
+      const isBool = typeof entry.value === "boolean";
+      const roles = entry.role
+        ? [entry.role]
+        : (isBool ? ["checkbox"] : ["textfield", "textarea"]);
+      let ok = false;
+      for (let attempt = 0; attempt < 2 && !ok; attempt++) {
+        const els = await queryFresh(roles);
+        const hit = findMatch(els, entry.match);
+        if (!hit) break;
+        try {
+          if (isBool) {
+            const cur = hit.value === 1 || hit.value === true || String(hit.value || "").toLowerCase() === "true" || hit.checked === true;
+            if (cur !== entry.value) await app.click(hit.element_token);
+          } else {
+            const valStr = String(entry.value ?? "");
+            if (entry.typeText) {
+              await app.typeText(valStr, hit.element_token);
+            } else {
+              try {
+                await app.setValue(hit.element_token, valStr);
+              } catch (e) {
+                if (/stale/i.test(String(e))) throw e;
+                await app.typeText(valStr, hit.element_token);
+              }
+            }
+          }
+          ok = true;
+          filled.push(String(entry.match));
+        } catch (e) {
+          if (attempt === 1) throw e;
+          await cua.sleep(80);
+        }
+      }
+      if (!ok) missing.push(String(entry.match));
+    }
+    let submitted = null;
+    if (o.submit) {
+      const btns = await queryFresh(["button"]);
+      const subBtn = findMatch(btns, o.submit);
+      if (subBtn) {
+        await app.click(subBtn.element_token);
+        submitted = this.text(subBtn);
+        if (o.postSubmitMs !== 0) await cua.sleep(o.postSubmitMs || 250);
+      }
+    }
+    return { filled, missing, submitted };
   },
   async open(bundleOrApp, urlOrPath, waitMs) {
     const args = this._isBundleId(bundleOrApp) ? { bundle_id: bundleOrApp } : { name: bundleOrApp };
@@ -591,31 +666,41 @@ def adjust_script_error_line(error_msg: str | None, line_offset: int) -> str | N
 
 
 def add_script_error_hint(error_msg: str | None, script: str) -> str | None:
-    """Append a concise 1-line API hint when a script hits common `cua.*` TypeErrors."""
-    if not error_msg or "not a function" not in error_msg:
+    """Append a concise 1-line API hint when a script hits common `cua.*` or stale-token errors."""
+    if not error_msg:
         return error_msg
 
-    line_match = _LINE_ERR_RE.search(error_msg)
-    target_snippet = script
-    if line_match and "prelude line" not in error_msg:
-        lines = script.splitlines()
-        idx = int(line_match.group(1)) - 1
-        if 0 <= idx < len(lines):
-            target_snippet = lines[idx]
-
     hints: list[str] = []
-    if "cua.killApp" in target_snippet:
-        hints.append("cua.killApp does not exist; use `await ui.quitApp(appName, {discardUnsaved: true})`")
-    if "cua.hotkey" in target_snippet:
-        hints.append("cua.hotkey does not exist; use `await ui.hotkey(winOrApp, ['cmd','w'])` or `await app.hotkey(['cmd','w'])`")
-    if re.search(
-        r"\b(?!app\b|target\b|wApp\b|pApp\b)[A-Za-z_$][\w$]*\.(query|click|doubleClick|setValue|typeText)\s*\(",
-        target_snippet,
-    ):
+
+    if "stale" in error_msg.lower():
         hints.append(
-            "elements from app.query() are plain objects; call `app.click(el.element_token)` and "
-            "`app.query(...)` on the app handle (for Chrome tabs use `ui.closeChromeTabs(pattern)`)"
+            "element_token becomes stale after click/setValue changes DOM or focus; "
+            "re-query via `await app.query(...)` before the next action or use "
+            "`await ui.fillForm(app, { 'Field Label': 'value' }, { submit: 'Submit' })` "
+            "(also omit `open_url` on retries if the tab is already open)"
         )
+
+    if "not a function" in error_msg:
+        line_match = _LINE_ERR_RE.search(error_msg)
+        target_snippet = script
+        if line_match and "prelude line" not in error_msg:
+            lines = script.splitlines()
+            idx = int(line_match.group(1)) - 1
+            if 0 <= idx < len(lines):
+                target_snippet = lines[idx]
+
+        if "cua.killApp" in target_snippet:
+            hints.append("cua.killApp does not exist; use `await ui.quitApp(appName, {discardUnsaved: true})`")
+        if "cua.hotkey" in target_snippet:
+            hints.append("cua.hotkey does not exist; use `await ui.hotkey(winOrApp, ['cmd','w'])` or `await app.hotkey(['cmd','w'])`")
+        if re.search(
+            r"\b(?!app\b|target\b|wApp\b|pApp\b)[A-Za-z_$][\w$]*\.(query|click|doubleClick|setValue|typeText)\s*\(",
+            target_snippet,
+        ):
+            hints.append(
+                "elements from app.query() are plain objects; call `app.click(el.element_token)` and "
+                "`app.query(...)` on the app handle (for Chrome tabs use `ui.closeChromeTabs(pattern)`)"
+            )
 
     if not hints:
         return error_msg

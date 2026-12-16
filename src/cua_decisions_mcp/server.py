@@ -6,7 +6,7 @@ Key capabilities:
 - Native async `google-genai` (`client.aio.decisions.create`) with strict timeouts
 - Fail-fast question validation (`noul` / `choice` / `score` only; maps `bool` -> `noul`)
 - Ghost-window-resistant ranking + capture fallback across candidate windows
-- Standalone `open_app` launching + `ui.*` lifecycle/exploration QuickJS prelude
+- Standalone `open_app` launching + `ui.*` lifecycle/form/exploration QuickJS prelude
 - Compact Pydantic JSON responses + lightweight phase tracing (`debug.log`).
 """
 
@@ -21,7 +21,9 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+
+from pydantic import Field
 
 try:
     from mcp.server.mcpserver import MCPServer
@@ -57,15 +59,27 @@ from .usage_stats import default_usage_log_path, estimate_llm_tokens_saved
 
 logger = logging.getLogger("cua_decisions_mcp.server")
 
+QUESTIONS_FIELD_DESC = (
+    "Closed-form Gemini Decisions questions ONLY: 'noul' (yes/no probability), "
+    "'choice' (criteria dict), or 'score' (criteria list). NEVER use 'text' or 'extract' — "
+    "return extracted strings from `script` instead, or pass null/None for AX-only runs."
+)
+
+OPEN_URL_FIELD_DESC = (
+    "Optional URL or local file path to open before running `script`. "
+    "Omit on retries if the page/tab is already open to avoid opening duplicate tabs."
+)
+
 SERVER_INSTRUCTIONS = (
     "Fast macOS CUA + Gemini Decisions gateway. Use `run_and_decide` for 1-turn execute+verify "
-    "(auto-injects `ui.*`: frontWindow, windows, runningApps, pageOutline, open, hotkey, closeWindow, "
-    "closeAllWindows, quitApp, chromeTabs, closeChromeTabs, dismissDialogs, clickSeq, setDocText, "
-    "webHeadings, finderItems, text; supports standalone `open_app` or `open_url`). "
+    "(auto-injects `ui.*`: frontWindow, windows, runningApps, pageOutline, fillForm, open, hotkey, "
+    "closeWindow, closeAllWindows, quitApp, chromeTabs, closeChromeTabs, dismissDialogs, clickSeq, "
+    "setDocText, webHeadings, finderItems, text; supports standalone `open_app` or `open_url`). "
     "IMPORTANT: `questions` ONLY supports 'noul' (yes/no), 'choice' (criteria dict), or 'score' "
-    "(criteria list) — NEVER free-text ('text'). To inspect an unknown page, pass `questions=None` "
-    "and return `await ui.pageOutline(app)`. Use `find_and_act` for 1-turn AX-choice grounding and "
-    "`decide_on_text(texts=[...])` for batched risk scoring."
+    "(criteria list) — NEVER free-text ('text'/'extract'). To inspect or extract text from a page, "
+    "return it from `script` (e.g. `ui.pageOutline(app)`). For multi-field forms, use "
+    "`await ui.fillForm(app, { 'Label': 'value', 'Checkbox': true }, { submit: 'Submit' })` "
+    "to avoid stale element_tokens. Omit `open_url` on retries if the tab is already open."
 )
 
 _INTENT_STOPWORDS = frozenset({
@@ -813,11 +827,11 @@ async def _run_and_decide_impl(
 @mcp.tool()
 async def run_and_decide(
     script: str,
-    questions: dict[str, dict[str, Any]] | None = None,
+    questions: Annotated[dict[str, dict[str, Any]] | None, Field(description=QUESTIONS_FIELD_DESC)] = None,
     app_name: str | None = None,
     pid: int | None = None,
     window_id: int | None = None,
-    open_url: str | None = None,
+    open_url: Annotated[str | None, Field(description=OPEN_URL_FIELD_DESC)] = None,
     open_app: str | None = None,
     open_wait_ms: int = 350,
     text_context: str | None = None,
@@ -843,9 +857,9 @@ async def run_and_decide(
     Auto-injected `ui.*` helpers inside `script`:
     - Windows & apps: `ui.frontWindow(appOrPid)`, `ui.windows(appOrPid)`, `ui.runningApps(pat?)`, `ui.open(app, url?)`
     - Lifecycle & tabs: `ui.hotkey(target, keys)`, `ui.closeWindow(win, {discard?})`, `ui.closeAllWindows(app, {discard?})`, `ui.quitApp(app, {discardUnsaved?})`, `ui.chromeTabs()`, `ui.closeChromeTabs(pat)`
-    - Inspection & UI: `ui.pageOutline(app)` (compact headings/inputs/buttons), `ui.text(el)`, `ui.dismissDialogs(app, rx?)`, `ui.clickSeq(app, seq)`, `ui.setDocText(app, text)`, `ui.webHeadings(app)`, `ui.finderItems(app)`
+    - Forms & UI: `ui.fillForm(app, { 'Label': 'val', 'Check': true }, { submit?: 'Save' })` (stale-token-safe!), `ui.pageOutline(app)`, `ui.text(el)`, `ui.dismissDialogs(app, rx?)`, `ui.clickSeq(app, seq)`, `ui.setDocText(app, text)`, `ui.webHeadings(app)`, `ui.finderItems(app)`
 
-    `questions` schema (ONLY closed-form types — NO free-text `'text'`):
+    `questions` schema (ONLY closed-form types — NO free-text `'text'`/`'extract'`):
     - Noul (yes/no): `{"ok": {"question": "Is X visible?", "expected": true}}` (or `type: "noul"`)
     - Choice: `{"pick": {"type": "choice", "instructions": "...", "criteria": {"a": "...", "z_other": "None"}}}`
     - Score: `{"risk": {"type": "score", "instructions": "...", "criteria": ["1: Safe", ..., "5: Destructive"]}}`
@@ -956,7 +970,7 @@ async def find_and_act(
     role: str | None = None,
     max_candidates: int = 20,
     confidence_threshold: float = 0.85,
-    verify_questions: dict[str, dict[str, Any]] | None = None,
+    verify_questions: Annotated[dict[str, dict[str, Any]] | None, Field(description=QUESTIONS_FIELD_DESC)] = None,
     resolution: Literal["low", "medium", "high"] = "low",
     session: str | None = None,
 ) -> FindAndActResult:
@@ -1212,7 +1226,7 @@ async def find_and_act(
 
 @mcp.tool()
 async def capture_and_decide(
-    questions: dict[str, dict[str, Any]],
+    questions: Annotated[dict[str, dict[str, Any]], Field(description=QUESTIONS_FIELD_DESC)],
     pid: int | None = None,
     window_id: int | None = None,
     app_name: str | None = None,
@@ -1225,7 +1239,7 @@ async def capture_and_decide(
 ) -> DecisionResult:
     """Capture a window screenshot via persistent `cua-driver` (`display_only=True`) and
     evaluate `noul`/`choice`/`score` questions with `gemini-decision-2` in ONE call.
-    (Free-text `'text'` questions are not supported.)
+    (Free-text `'text'`/`'extract'` questions are not supported.)
     """
     trace_id = f"cad-{uuid.uuid4().hex[:8]}"
     return await _capture_and_evaluate_async(
@@ -1247,7 +1261,7 @@ async def capture_and_decide(
 @mcp.tool()
 async def decide_on_image(
     image_path: str,
-    questions: dict[str, dict[str, Any]],
+    questions: Annotated[dict[str, dict[str, Any]], Field(description=QUESTIONS_FIELD_DESC)],
     text_context: str | None = None,
     expected_noul: dict[str, bool] | None = None,
     resolution: Literal["low", "medium", "high"] = "low",
@@ -1384,7 +1398,7 @@ async def _evaluate_single_text_async(
 
 @mcp.tool()
 async def decide_on_text(
-    questions: dict[str, dict[str, Any]],
+    questions: Annotated[dict[str, dict[str, Any]], Field(description=QUESTIONS_FIELD_DESC)],
     text: str | None = None,
     texts: list[str] | None = None,
     expected_noul: dict[str, bool] | None = None,

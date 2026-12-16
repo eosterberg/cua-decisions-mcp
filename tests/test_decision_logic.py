@@ -43,6 +43,8 @@ from cua_decisions_mcp.models import (
     DecisionResult,
 )
 from cua_decisions_mcp.server import (
+    OPEN_URL_FIELD_DESC,
+    QUESTIONS_FIELD_DESC,
     _extract_intent_keywords,
     capture_and_decide,
     decide_on_image,
@@ -269,6 +271,7 @@ def test_js_prelude_injection_and_line_adjustment() -> None:
     assert offset == JS_PRELUDE_LINES
     assert "const ui = {" in combined
     assert "pageOutline" in JS_PRELUDE
+    assert "async fillForm(" in JS_PRELUDE
     assert "ghostTitles" in JS_PRELUDE
     assert combined.endswith("return await ui.frontWindow('Finder');")
 
@@ -278,6 +281,14 @@ def test_js_prelude_injection_and_line_adjustment() -> None:
     raw_same, zero_off = inject_js_prelude("return 1;", enabled=False)
     assert raw_same == "return 1;"
     assert zero_off == 0
+
+
+def test_mcp_schema_field_descriptions_warn_against_text_and_duplicate_tabs() -> None:
+    assert "NEVER use 'text' or 'extract'" in QUESTIONS_FIELD_DESC
+    assert "duplicate tabs" in OPEN_URL_FIELD_DESC
+    ann = run_and_decide.__annotations__
+    assert "questions" in ann
+    assert "open_url" in ann
 
 
 def test_compact_model_serialization_strips_nulls_and_noise() -> None:
@@ -1181,7 +1192,7 @@ def test_select_best_window_skips_sharing_indicator_and_matches_bundle_id() -> N
     assert (pid, wid, title) == (200, 2, "Untitled.rtf")
 
 
-def test_add_script_error_hint_for_common_cua_typeerrors() -> None:
+def test_add_script_error_hint_for_common_cua_typeerrors_and_stale_tokens() -> None:
     script_kill = "const apps = await cua.listApps();\nawait cua.killApp({ pid: 1 });"
     h1 = add_script_error_hint("(line 2) TypeError: not a function", script_kill)
     assert h1 is not None and "ui.quitApp" in h1
@@ -1193,6 +1204,9 @@ def test_add_script_error_hint_for_common_cua_typeerrors() -> None:
     script_tab = "const btns = await tab.query({ role: 'button' });"
     h3 = add_script_error_hint("(line 1) TypeError: not a function", script_tab)
     assert h3 is not None and "element_token" in h3 and "closeChromeTabs" in h3
+
+    h4 = add_script_error_hint("(line 21, set_value) set_value failed: element_token is stale", "await app.setValue(tok, 'x');")
+    assert h4 is not None and "ui.fillForm" in h4 and "open_url" in h4
 
 
 def test_js_prelude_fixes_open_and_exposes_lifecycle_helpers() -> None:
@@ -1206,6 +1220,7 @@ def test_js_prelude_fixes_open_and_exposes_lifecycle_helpers() -> None:
         "async quitApp(",
         "async chromeTabs(",
         "async closeChromeTabs(",
+        "async fillForm(",
     ):
         assert helper in JS_PRELUDE
     assert "window_sharing_indicator" in JS_PRELUDE
