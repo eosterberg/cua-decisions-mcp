@@ -12,7 +12,51 @@ from __future__ import annotations
 
 import re
 
-JS_PRELUDE = r"""const ui = {
+JS_PRELUDE = r"""if (typeof setTimeout === "undefined" && typeof cua !== "undefined" && typeof cua.sleep === "function") {
+  globalThis.setTimeout = (fn, ms) => {
+    Promise.resolve(cua.sleep(ms || 0)).then(() => { if (typeof fn === "function") fn(); });
+    return 0;
+  };
+}
+const _wrapEl = (app, el) => {
+  if (!el || typeof el !== "object" || !el.element_token || typeof el.click === "function") return el;
+  try {
+    Object.defineProperties(el, {
+      click: { value: () => app.click(el.element_token), enumerable: false },
+      doubleClick: { value: () => app.doubleClick(el.element_token), enumerable: false },
+      setValue: { value: (v) => app.setValue(el.element_token, String(v ?? "")), enumerable: false },
+      typeText: { value: (v) => app.typeText(String(v ?? ""), el.element_token), enumerable: false },
+    });
+  } catch (_) {}
+  return el;
+};
+const _wrapApp = (app) => {
+  if (!app || typeof app !== "object" || app.__wrapped || typeof app.query !== "function") return app;
+  return new Proxy(app, {
+    get(target, prop) {
+      if (prop === "__wrapped") return true;
+      if (prop === "query") {
+        return async (...args) => {
+          const res = await target.query(...args);
+          return Array.isArray(res) ? res.map(el => _wrapEl(target, el)) : res;
+        };
+      }
+      const val = target[prop];
+      return typeof val === "function" ? val.bind(target) : val;
+    },
+  });
+};
+if (typeof cua !== "undefined") {
+  for (const fnName of ["getApp", "launch"]) {
+    if (typeof cua[fnName] === "function") {
+      try {
+        const orig = cua[fnName].bind(cua);
+        cua[fnName] = async (...args) => _wrapApp(await orig(...args));
+      } catch (_) {}
+    }
+  }
+}
+const ui = {
   text(el) {
     if (!el) return "";
     return String(el.label || el.title || el.value || el.description || el.text || "").trim();
