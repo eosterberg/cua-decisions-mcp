@@ -81,8 +81,6 @@ OPEN_URL_FIELD_DESC = (
     "Omit on retries if the page/tab is already open to avoid opening duplicate tabs."
 )
 
-_OPEN_URL_DEDUP_TTL_S = 60.0
-_RECENT_OPENED_URLS: dict[tuple[str, str], float] = {}
 
 SERVER_INSTRUCTIONS = (
     "Fast macOS CUA + Gemini Decisions gateway. Use `run_and_decide` for 1-turn execute+verify "
@@ -600,32 +598,13 @@ async def _run_and_decide_impl(
         try:
             url_clean = open_url.strip()
             target_open_app = open_app or app_name
-            dedup_key = (url_clean, (target_open_app or "").strip().lower())
-            recently_opened = (
-                time.monotonic() - _RECENT_OPENED_URLS.get(dedup_key, -1e9)
-            ) < _OPEN_URL_DEDUP_TTL_S
-            skip_open = False
-            if recently_opened and target_open_app:
-                try:
-                    skip_open = bool(
-                        await resolve_candidate_windows_async(
-                            client=cua_client,
-                            app_name=target_open_app,
-                        )
-                    )
-                except Exception:
-                    skip_open = False
-            if skip_open:
-                trace_phase(trace_id, "open_url_reused", url=url_clean[:80], app=target_open_app)
-            else:
-                open_ms = await open_url_async(
-                    url_clean,
-                    app=target_open_app,
-                    client=cua_client,
-                    wait_ms=open_wait_ms,
-                )
-                _RECENT_OPENED_URLS[dedup_key] = time.monotonic()
-                trace_phase(trace_id, "open_url_done", url=url_clean[:80], ms=open_ms)
+            open_ms = await open_url_async(
+                url_clean,
+                app=target_open_app,
+                client=cua_client,
+                wait_ms=open_wait_ms,
+            )
+            trace_phase(trace_id, "open_url_done", url=url_clean[:80], ms=open_ms)
         except Exception as exc:
             trace_phase(trace_id, "open_url_error", err=str(exc)[:160])
             return RunAndDecideResult(

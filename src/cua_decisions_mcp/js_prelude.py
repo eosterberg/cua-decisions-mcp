@@ -761,6 +761,8 @@ def add_script_error_hint(error_msg: str | None, script: str) -> str | None:
             hints.append("cua.hotkey does not exist; use `await ui.hotkey(winOrApp, ['cmd','w'])` or `await app.hotkey(['cmd','w'])`")
         if "cua.typeText" in target_snippet:
             hints.append("cua.typeText does not exist; use `await app.typeText(text, el.element_token)` or `await ui.fillForm(app, ...)`")
+        if "bringToFront" in target_snippet:
+            hints.append("bringToFront does not exist; use `await ui.open(appName)` to activate an app or pass `open_app`/`open_url`")
         if re.search(
             r"\b(?!app\b|target\b|wApp\b|pApp\b)[A-Za-z_$][\w$]*\.(query|click|doubleClick|setValue|typeText)\s*\(",
             target_snippet,
