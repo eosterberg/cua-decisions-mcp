@@ -1398,8 +1398,6 @@ def test_hints_for_no_window_and_positive_noul_guidance() -> None:
     assert "ui.setDocText" in srv.SCRIPT_FIELD_DESC
 
 
-def test_js_prelude_includes_settimeout_polyfill_and_element_action_wrappers() -> None:
+def test_js_prelude_includes_settimeout_polyfill() -> None:
     assert "globalThis.setTimeout" in JS_PRELUDE
-    assert "const _wrapEl = (app, el)" in JS_PRELUDE
-    assert "enumerable: false" in JS_PRELUDE
-    assert "const _wrapApp = (app)" in JS_PRELUDE
+    assert "_wrapApp" not in JS_PRELUDE
