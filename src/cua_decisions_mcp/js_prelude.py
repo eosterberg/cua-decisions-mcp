@@ -159,15 +159,17 @@ JS_PRELUDE = r"""const ui = {
       if (exact) return exact;
       return els.find(el => el && el.element_token && labelOf(el).some(s => s.toLowerCase().includes(needle))) || null;
     };
-    const queryFresh = async (roles) => {
-      const out = [];
+    const findFresh = async (roles, spec) => {
       for (const role of roles) {
         try {
           const res = await app.query({ role });
-          if (Array.isArray(res)) for (const el of res) out.push(el);
+          if (Array.isArray(res)) {
+            const hit = findMatch(res, spec);
+            if (hit) return hit;
+          }
         } catch (_) {}
       }
-      return out;
+      return null;
     };
     const filled = [], missing = [];
     for (const entry of entries) {
@@ -177,8 +179,7 @@ JS_PRELUDE = r"""const ui = {
         : (isBool ? ["checkbox"] : ["textfield", "textarea"]);
       let ok = false;
       for (let attempt = 0; attempt < 2 && !ok; attempt++) {
-        const els = await queryFresh(roles);
-        const hit = findMatch(els, entry.match);
+        const hit = await findFresh(roles, entry.match);
         if (!hit) break;
         try {
           if (isBool) {
@@ -208,8 +209,7 @@ JS_PRELUDE = r"""const ui = {
     }
     let submitted = null;
     if (o.submit) {
-      const btns = await queryFresh(["button"]);
-      const subBtn = findMatch(btns, o.submit);
+      const subBtn = await findFresh(["button"], o.submit);
       if (subBtn) {
         await app.click(subBtn.element_token);
         submitted = this.text(subBtn);
@@ -680,6 +680,12 @@ def add_script_error_hint(error_msg: str | None, script: str) -> str | None:
             "(also omit `open_url` on retries if the tab is already open)"
         )
 
+    if "not a live window" in error_msg.lower():
+        hints.append(
+            "window_id is closed/stale; fetch a fresh window via "
+            "`const win = await ui.frontWindow('Google Chrome')`"
+        )
+
     if "not a function" in error_msg:
         line_match = _LINE_ERR_RE.search(error_msg)
         target_snippet = script
@@ -693,6 +699,8 @@ def add_script_error_hint(error_msg: str | None, script: str) -> str | None:
             hints.append("cua.killApp does not exist; use `await ui.quitApp(appName, {discardUnsaved: true})`")
         if "cua.hotkey" in target_snippet:
             hints.append("cua.hotkey does not exist; use `await ui.hotkey(winOrApp, ['cmd','w'])` or `await app.hotkey(['cmd','w'])`")
+        if "cua.typeText" in target_snippet:
+            hints.append("cua.typeText does not exist; use `await app.typeText(text, el.element_token)` or `await ui.fillForm(app, ...)`")
         if re.search(
             r"\b(?!app\b|target\b|wApp\b|pApp\b)[A-Za-z_$][\w$]*\.(query|click|doubleClick|setValue|typeText)\s*\(",
             target_snippet,

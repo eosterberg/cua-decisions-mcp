@@ -1283,3 +1283,52 @@ def test_find_and_act_enriches_and_prioritizes_tab_close_buttons() -> None:
     probe_script_sent = mock_run.call_args_list[0].kwargs["script"]
     assert 'role: "radiobutton"' in probe_script_sent
     assert '"aftonbladet"' in probe_script_sent
+
+
+def test_fill_form_avoids_cross_role_stale_token_queries_and_hints() -> None:
+    assert "const findFresh = async (roles, spec)" in JS_PRELUDE
+    assert "queryFresh" not in JS_PRELUDE
+
+    h_type = add_script_error_hint("(line 3) TypeError: not a function", "await cua.typeText('hi');")
+    assert h_type is not None and "app.typeText" in h_type
+
+    h_win = add_script_error_hint("window_id 6562 is not a live window", "return 1;")
+    assert h_win is not None and "ui.frontWindow" in h_win
+
+
+def test_run_and_decide_deduplicates_recent_open_url_on_retry() -> None:
+    from cua_decisions_mcp import server as srv
+
+    srv._RECENT_OPENED_URLS.clear()
+    script_res = CuaScriptResult(ok=True, value={"ok": True}, elapsed_ms=40, driver_calls=2)
+    try:
+        with (
+            patch("cua_decisions_mcp.server.open_url_async", new=AsyncMock(return_value=120)) as mock_open,
+            patch(
+                "cua_decisions_mcp.server.resolve_candidate_windows_async",
+                new=AsyncMock(return_value=[(1239, 276, "Register a new OAuth application")]),
+            ),
+            patch("cua_decisions_mcp.server.run_cua_script_async", new=AsyncMock(return_value=script_res)),
+        ):
+            r1 = asyncio.run(
+                run_and_decide(
+                    open_url="file:///tmp/oauth_form.html",
+                    open_app="Google Chrome",
+                    script="return { ok: true };",
+                    questions=None,
+                )
+            )
+            r2 = asyncio.run(
+                run_and_decide(
+                    open_url="file:///tmp/oauth_form.html",
+                    open_app="Google Chrome",
+                    script="return { ok: true };",
+                    questions=None,
+                )
+            )
+        assert r1.script_ok is True and r2.script_ok is True
+        assert mock_open.await_count == 1
+        assert "expected': false" in srv.QUESTIONS_FIELD_DESC
+        assert "app.click(el.element_token)" in srv.SCRIPT_FIELD_DESC
+    finally:
+        srv._RECENT_OPENED_URLS.clear()

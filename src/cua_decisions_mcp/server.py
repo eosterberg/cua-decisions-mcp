@@ -59,16 +59,29 @@ from .usage_stats import default_usage_log_path, estimate_llm_tokens_saved
 
 logger = logging.getLogger("cua_decisions_mcp.server")
 
+SCRIPT_FIELD_DESC = (
+    "QuickJS async body with auto-injected `ui.*` helpers. Elements from `app.query()` are "
+    "plain objects (NOT Playwright locators): call `app.click(el.element_token)`, "
+    "`app.setValue(el.element_token, val)`, `app.typeText(val, el.element_token)`, "
+    "`ui.hotkey(winOrApp, ['cmd','w'])`. For forms, prefer "
+    "`await ui.fillForm(app, {'Label': 'val', 'Checkbox': true}, {submit: 'Submit'})`."
+)
+
 QUESTIONS_FIELD_DESC = (
     "Closed-form Gemini Decisions questions ONLY: 'noul' (yes/no probability), "
     "'choice' (criteria dict), or 'score' (criteria list). NEVER use 'text' or 'extract' — "
-    "return extracted strings from `script` instead, or pass null/None for AX-only runs."
+    "return extracted strings from `script` instead, or pass null/None for AX-only runs. "
+    "For negative 'noul' checks (e.g. 'Are there validation errors?'), you MUST set "
+    "'expected': false (defaults to true)."
 )
 
 OPEN_URL_FIELD_DESC = (
     "Optional URL or local file path to open before running `script`. "
     "Omit on retries if the page/tab is already open to avoid opening duplicate tabs."
 )
+
+_OPEN_URL_DEDUP_TTL_S = 60.0
+_RECENT_OPENED_URLS: dict[tuple[str, str], float] = {}
 
 SERVER_INSTRUCTIONS = (
     "Fast macOS CUA + Gemini Decisions gateway. Use `run_and_decide` for 1-turn execute+verify "
@@ -584,12 +597,33 @@ async def _run_and_decide_impl(
     # 2. Optional pre-step URL/path or standalone app launch (eliminates separate LLM turn)
     if open_url and open_url.strip():
         try:
-            open_ms = await open_url_async(
-                open_url.strip(),
-                app=open_app or app_name,
-                wait_ms=open_wait_ms,
-            )
-            trace_phase(trace_id, "open_url_done", url=open_url.strip()[:80], ms=open_ms)
+            url_clean = open_url.strip()
+            target_open_app = open_app or app_name
+            dedup_key = (url_clean, (target_open_app or "").strip().lower())
+            recently_opened = (
+                time.monotonic() - _RECENT_OPENED_URLS.get(dedup_key, -1e9)
+            ) < _OPEN_URL_DEDUP_TTL_S
+            skip_open = False
+            if recently_opened and target_open_app:
+                try:
+                    skip_open = bool(
+                        await resolve_candidate_windows_async(
+                            client=cua_client,
+                            app_name=target_open_app,
+                        )
+                    )
+                except Exception:
+                    skip_open = False
+            if skip_open:
+                trace_phase(trace_id, "open_url_reused", url=url_clean[:80], app=target_open_app)
+            else:
+                open_ms = await open_url_async(
+                    url_clean,
+                    app=target_open_app,
+                    wait_ms=open_wait_ms,
+                )
+                _RECENT_OPENED_URLS[dedup_key] = time.monotonic()
+                trace_phase(trace_id, "open_url_done", url=url_clean[:80], ms=open_ms)
         except Exception as exc:
             trace_phase(trace_id, "open_url_error", err=str(exc)[:160])
             return RunAndDecideResult(
@@ -826,7 +860,7 @@ async def _run_and_decide_impl(
 
 @mcp.tool()
 async def run_and_decide(
-    script: str,
+    script: Annotated[str, Field(description=SCRIPT_FIELD_DESC)],
     questions: Annotated[dict[str, dict[str, Any]] | None, Field(description=QUESTIONS_FIELD_DESC)] = None,
     app_name: str | None = None,
     pid: int | None = None,
