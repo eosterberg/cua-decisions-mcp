@@ -84,7 +84,7 @@ JS_PRELUDE = r"""const ui = {
   },
   async pageOutline(app, opts) {
     const o = opts || {};
-    const maxH = o.maxHeadings || 8, maxI = o.maxInputs || 12, maxB = o.maxButtons || 15, maxL = o.maxLinks || 12;
+    const maxH = o.maxHeadings || 8, maxI = o.maxInputs || 12, maxB = o.maxButtons || 40, maxL = o.maxLinks || 12;
     const trunc = (s, n) => {
       const t = String(s || "").replace(/\s+/g, " ").trim();
       return t.length > n ? (t.slice(0, n) + "...") : t;
@@ -117,11 +117,12 @@ JS_PRELUDE = r"""const ui = {
       } catch (_) {}
       if (inputs.length >= maxI) break;
     }
+    const chromeChromeRx = /^(back|forward|reload|bookmark this tab|view site information|extensions|side panel|customize and control google chrome|search tabs|new tab|tab search|you)$/i;
     const buttons = [], seenB = new Set();
     try {
       for (const b of (await app.query({ role: "button" })) || []) {
         const lbl = trunc(this.text(b), 60);
-        if (lbl && !seenB.has(lbl)) {
+        if (lbl && !chromeChromeRx.test(lbl) && !seenB.has(lbl)) {
           seenB.add(lbl); buttons.push(lbl);
           if (buttons.length >= maxB) break;
         }
@@ -264,7 +265,7 @@ JS_PRELUDE = r"""const ui = {
     }
   },
   async dismissDialogs(app, pattern, maxRounds) {
-    const rx = pattern instanceof RegExp ? pattern : /^(don't save|spara inte|delete|radera|revert changes|discard|new document|nytt dokument|godkänn alla|accept all)$/i;
+    const rx = pattern instanceof RegExp ? pattern : /^(don't save|spara inte|delete|radera|revert changes|discard|dismiss|avvisa|got it|jag förstår|new document|nytt dokument|godkänn alla|accept all)$/i;
     const clicked = [];
     for (let r = 0; r < (maxRounds || 2); r++) {
       const btns = await app.query({ role: "button" });
@@ -680,7 +681,22 @@ def add_script_error_hint(error_msg: str | None, script: str) -> str | None:
             "(also omit `open_url` on retries if the tab is already open)"
         )
 
-    if "not a live window" in error_msg.lower():
+    if "settimeout is not defined" in error_msg.lower():
+        hints.append("QuickJS has no setTimeout; use `await cua.sleep(ms)` instead")
+
+    err_low = error_msg.lower()
+    if "no window for pid" in err_low:
+        hints.append(
+            "app has no open window yet; wait briefly (`await cua.sleep(300)`), "
+            "use `await ui.open(appName)`, or for documents use `await ui.setDocText(appName, text, {fresh: true})`"
+        )
+    if "cannot read property 'pid' of null" in err_low or "cannot read properties of null" in err_low:
+        hints.append(
+            "ui.frontWindow(...) returned null (app may still be launching or have no visible window); "
+            "sleep briefly and retry or check `await ui.runningApps()`"
+        )
+
+    if "not a live window" in err_low:
         hints.append(
             "window_id is closed/stale; fetch a fresh window via "
             "`const win = await ui.frontWindow('Google Chrome')`"

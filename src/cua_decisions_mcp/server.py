@@ -63,16 +63,17 @@ SCRIPT_FIELD_DESC = (
     "QuickJS async body with auto-injected `ui.*` helpers. Elements from `app.query()` are "
     "plain objects (NOT Playwright locators): call `app.click(el.element_token)`, "
     "`app.setValue(el.element_token, val)`, `app.typeText(val, el.element_token)`, "
-    "`ui.hotkey(winOrApp, ['cmd','w'])`. For forms, prefer "
-    "`await ui.fillForm(app, {'Label': 'val', 'Checkbox': true}, {submit: 'Submit'})`."
+    "`ui.hotkey(winOrApp, ['cmd','w'])`, `await cua.sleep(ms)` (no setTimeout). "
+    "Prefer `ui.fillForm(app, {'Label': 'val', 'Checkbox': true}, {submit: 'Submit'})` for forms "
+    "and `ui.setDocText('TextEdit', text, {fresh: true})` for fresh document text."
 )
 
 QUESTIONS_FIELD_DESC = (
     "Closed-form Gemini Decisions questions ONLY: 'noul' (yes/no probability), "
     "'choice' (criteria dict), or 'score' (criteria list). NEVER use 'text' or 'extract' — "
     "return extracted strings from `script` instead, or pass null/None for AX-only runs. "
-    "For negative 'noul' checks (e.g. 'Are there validation errors?'), you MUST set "
-    "'expected': false (defaults to true)."
+    "Prefer positively phrased 'noul' questions (e.g. 'Is the view free of error dialogs?') "
+    "so default expected=true matches; for negative checks, you MUST set 'expected': false."
 )
 
 OPEN_URL_FIELD_DESC = (
@@ -620,6 +621,7 @@ async def _run_and_decide_impl(
                 open_ms = await open_url_async(
                     url_clean,
                     app=target_open_app,
+                    client=cua_client,
                     wait_ms=open_wait_ms,
                 )
                 _RECENT_OPENED_URLS[dedup_key] = time.monotonic()

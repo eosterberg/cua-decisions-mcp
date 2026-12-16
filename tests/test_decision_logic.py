@@ -1332,3 +1332,72 @@ def test_run_and_decide_deduplicates_recent_open_url_on_retry() -> None:
         assert "app.click(el.element_token)" in srv.SCRIPT_FIELD_DESC
     finally:
         srv._RECENT_OPENED_URLS.clear()
+
+
+def test_page_outline_filters_chrome_toolbar_and_hints_settimeout() -> None:
+    assert "bookmark this tab" in JS_PRELUDE
+    assert "maxButtons || 40" in JS_PRELUDE
+    assert "dismiss|avvisa" in JS_PRELUDE
+    h = add_script_error_hint("(line 4) ReferenceError: setTimeout is not defined", "setTimeout(() => {}, 100);")
+    assert h is not None and "cua.sleep" in h
+
+
+def test_open_url_async_polls_until_window_visible() -> None:
+    from cua_decisions_mcp.decision_engine import open_url_async
+
+    fake_proc = MagicMock()
+    fake_proc.returncode = 0
+    fake_proc.communicate = AsyncMock(return_value=(b"", b""))
+
+    fake_client = MagicMock()
+    fake_client.call_tool = AsyncMock(
+        side_effect=[
+            (False, {"windows": []}, "ok", 20),
+            (
+                False,
+                {
+                    "windows": [
+                        {
+                            "app_name": "System Settings",
+                            "pid": 555,
+                            "window_id": 901,
+                            "title": "Appearance",
+                            "is_on_screen": True,
+                            "bounds": {"width": 700, "height": 500},
+                        }
+                    ]
+                },
+                "ok",
+                20,
+            ),
+        ]
+    )
+
+    with (
+        patch("cua_decisions_mcp.decision_engine.asyncio.create_subprocess_exec", new=AsyncMock(return_value=fake_proc)),
+        patch("cua_decisions_mcp.decision_engine.asyncio.sleep", new=AsyncMock()),
+    ):
+        elapsed = asyncio.run(
+            open_url_async(
+                "x-apple.systempreferences:com.apple.Appearance-Settings.extension",
+                client=fake_client,
+                wait_ms=200,
+            )
+        )
+
+    assert elapsed >= 0
+    assert fake_client.call_tool.await_count == 2
+    assert fake_client.call_tool.call_args_list[0].args == ("list_windows", {"app": "System Settings"})
+
+
+def test_hints_for_no_window_and_positive_noul_guidance() -> None:
+    from cua_decisions_mcp import server as srv
+
+    h1 = add_script_error_hint("get_app failed: no window for pid 75695", "await cua.getApp({pid: 75695});")
+    assert h1 is not None and "ui.setDocText" in h1
+
+    h2 = add_script_error_hint("TypeError: cannot read property 'pid' of null", "const p = w.pid;")
+    assert h2 is not None and "frontWindow" in h2
+
+    assert "positively phrased" in srv.QUESTIONS_FIELD_DESC
+    assert "ui.setDocText" in srv.SCRIPT_FIELD_DESC

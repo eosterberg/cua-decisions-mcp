@@ -414,14 +414,35 @@ async def launch_app_async(
     return int((time.perf_counter() - t0) * 1000)
 
 
+def _has_real_onscreen_window(wins: Any) -> bool:
+    if not isinstance(wins, list):
+        return False
+    for w in wins:
+        if not isinstance(w, dict):
+            continue
+        if w.get("kind") == "window_sharing_indicator":
+            continue
+        if not w.get("is_on_screen"):
+            continue
+        bounds = w.get("bounds") or {}
+        if float(bounds.get("width", 0) or 0) <= 0 or float(bounds.get("height", 0) or 0) <= 0:
+            continue
+        title_low = str(w.get("title") or "").strip().lower()
+        if title_low in EXCLUDED_ACCESSORY_TITLES or title_low in GENERIC_GHOST_TITLES:
+            continue
+        return True
+    return False
+
+
 async def open_url_async(
     url_or_path: str,
     *,
     app: str | None = None,
+    client: CuaDriverClient | None = None,
     wait_ms: int = 350,
     timeout_s: float = 10.0,
 ) -> int:
-    """Open a URL or local path via macOS `open` (eliminates separate shell LLM turns)."""
+    """Open a URL or local path via macOS `open`, polling briefly for a visible window on cold launch."""
     t0 = time.perf_counter()
     cmd = ["/usr/bin/open"]
     if app and app.strip():
@@ -436,7 +457,28 @@ async def open_url_async(
     if proc.returncode != 0:
         err = stderr_b.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"open failed (exit {proc.returncode}): {err}")
-    if wait_ms > 0:
+
+    poll_app = (
+        app.strip()
+        if (app and app.strip())
+        else ("System Settings" if url_or_path.strip().lower().startswith("x-apple.systempreferences:") else None)
+    )
+    if wait_ms > 0 and client is not None and poll_app:
+        initial_s = min(wait_ms, 250) / 1000.0
+        await asyncio.sleep(initial_s)
+        max_wait_s = min(max(wait_ms, 2000), 5000) / 1000.0
+        deadline = time.perf_counter() + max(0.0, max_wait_s - initial_s)
+        while True:
+            w_err, w_parsed, _, _ = await client.call_tool(
+                "list_windows", {"app": poll_app}, timeout_s=min(timeout_s, 3.0)
+            )
+            if not w_err and isinstance(w_parsed, dict) and _has_real_onscreen_window(w_parsed.get("windows")):
+                await asyncio.sleep(0.15)
+                break
+            if time.perf_counter() >= deadline:
+                break
+            await asyncio.sleep(0.15)
+    elif wait_ms > 0:
         await asyncio.sleep(min(wait_ms, 5000) / 1000.0)
     return int((time.perf_counter() - t0) * 1000)
 
