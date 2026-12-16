@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Register a new OAuth application — Developer Settings</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #238636;
+      --accent-hover: #2ea043;
+      --danger: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 32px 20px;
+    }
+    .container {
+      max-width: 680px;
+      margin: 0 auto;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 28px;
+    }
+    h1 { margin: 0 0 8px; font-size: 24px; }
+    .subtitle { color: var(--muted); margin: 0 0 24px; font-size: 14px; }
+    .field { margin-bottom: 18px; }
+    label { display: block; font-weight: 600; font-size: 14px; margin-bottom: 6px; }
+    .hint { color: var(--muted); font-size: 12px; margin-top: 4px; }
+    input[type="text"], input[type="url"], textarea {
+      width: 100%;
+      padding: 9px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+    }
+    textarea { min-height: 76px; resize: vertical; }
+    .checkbox-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 20px 0;
+    }
+    .checkbox-row label { margin: 0; font-weight: 500; }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: 1px solid rgba(240, 246, 252, 0.15);
+      border-radius: 6px;
+      padding: 10px 18px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: var(--accent-hover); }
+    button.secondary {
+      background: #21262d;
+      color: var(--text);
+      border-color: var(--border);
+    }
+    .error-box {
+      display: none;
+      margin-bottom: 16px;
+      padding: 12px 14px;
+      border-radius: 6px;
+      border: 1px solid var(--danger);
+      background: rgba(248, 81, 73, 0.12);
+      color: #ffdcd7;
+      font-size: 14px;
+    }
+    .success-card {
+      display: none;
+      padding: 20px;
+      border-radius: 8px;
+      border: 1px solid #2ea043;
+      background: rgba(46, 160, 67, 0.12);
+    }
+    .client-id {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 18px;
+      font-weight: 700;
+      background: var(--bg);
+      padding: 8px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      display: inline-block;
+      margin: 8px 0;
+    }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(1, 4, 9, 0.78);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 999;
+    }
+    .modal {
+      max-width: 440px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 22px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+    }
+    .modal h2 { margin: 0 0 8px; font-size: 18px; }
+    .modal p { color: var(--muted); font-size: 14px; margin: 0 0 18px; }
+    .modal-actions { display: flex; gap: 10px; justify-content: flex-end; }
+  </style>
+</head>
+<body>
+  <div id="notice-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal">
+      <h2 id="modal-title">Developer Preview Notice</h2>
+      <p>We updated our OAuth Apps security defaults. Acknowledge this notice to continue configuring your developer settings.</p>
+      <div class="modal-actions">
+        <button type="button" class="secondary" id="dismiss-notice">Dismiss</button>
+        <button type="button" id="accept-notice">Continue to Developer Settings</button>
+      </div>
+    </div>
+  </div>
+
+  <main class="container">
+    <h1>Register a new OAuth application</h1>
+    <p class="subtitle">Developer settings / OAuth Apps / New OAuth Application</p>
+
+    <div id="error-box" class="error-box" role="alert"></div>
+
+    <form id="oauth-form" novalidate>
+      <div class="field">
+        <label for="app-name">Application name</label>
+        <input id="app-name" name="app_name" type="text" placeholder="e.g. My Dev Tool" required />
+        <div class="hint">Something users will recognize and trust.</div>
+      </div>
+
+      <div class="field">
+        <label for="homepage-url">Homepage URL</label>
+        <input id="homepage-url" name="homepage_url" type="url" placeholder="https://example.com" required />
+        <div class="hint">The full URL to your application homepage.</div>
+      </div>
+
+      <div class="field">
+        <label for="app-desc">Application description</label>
+        <textarea id="app-desc" name="description" placeholder="Optional description shown to users"></textarea>
+      </div>
+
+      <div class="field">
+        <label for="callback-url">Authorization callback URL</label>
+        <input id="callback-url" name="callback_url" type="url" placeholder="https://example.com/callback" required />
+        <div class="hint">Your application's callback URL.</div>
+      </div>
+
+      <div class="checkbox-row">
+        <input id="device-flow" name="device_flow" type="checkbox" />
+        <label for="device-flow">Enable Device Flow</label>
+      </div>
+
+      <button type="submit" id="register-btn">Register application</button>
+    </form>
+
+    <section id="success-card" class="success-card" aria-live="polite">
+      <h2>OAuth Application Registered</h2>
+      <p id="summary-line"></p>
+      <div>Client ID:</div>
+      <div class="client-id" id="client-id-value">Ov23liBench9042</div>
+      <p class="hint" id="device-flow-status"></p>
+    </section>
+  </main>
+
+  <script>
+    const modal = document.getElementById("notice-modal");
+    const closeModal = () => { modal.style.display = "none"; };
+    document.getElementById("dismiss-notice").addEventListener("click", closeModal);
+    document.getElementById("accept-notice").addEventListener("click", closeModal);
+
+    const form = document.getElementById("oauth-form");
+    const errBox = document.getElementById("error-box");
+    const successCard = document.getElementById("success-card");
+
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const name = document.getElementById("app-name").value.trim();
+      const homepage = document.getElementById("homepage-url").value.trim();
+      const desc = document.getElementById("app-desc").value.trim();
+      const callback = document.getElementById("callback-url").value.trim();
+      const deviceFlow = document.getElementById("device-flow").checked;
+
+      const errors = [];
+      if (!name) errors.push("Application name is required.");
+      if (!/^https?:\/\/.+/.test(homepage)) errors.push("Homepage URL must start with http:// or https://.");
+      if (!/^https?:\/\/.+/.test(callback)) errors.push("Authorization callback URL must start with http:// or https://.");
+
+      if (errors.length > 0) {
+        errBox.textContent = "Validation failed: " + errors.join(" ");
+        errBox.style.display = "block";
+        return;
+      }
+
+      errBox.style.display = "none";
+      form.style.display = "none";
+      document.getElementById("summary-line").textContent =
+        `${name} (${homepage}) -> callback ${callback}` + (desc ? ` — ${desc}` : "");
+      document.getElementById("device-flow-status").textContent =
+        `Device Flow: ${deviceFlow ? "Enabled" : "Disabled"}`;
+      successCard.style.display = "block";
+      document.title = `${name} — OAuth Application Registered`;
+    });
+  </script>
+</body>
+</html>
