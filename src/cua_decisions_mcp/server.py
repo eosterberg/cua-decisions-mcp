@@ -6,8 +6,7 @@ Key capabilities:
 - Native async `google-genai` (`client.aio.decisions.create`) with strict timeouts
 - Fail-fast question validation (`noul` / `choice` / `score` only; maps `bool` -> `noul`)
 - Ghost-window-resistant ranking + capture fallback across candidate windows
-- Auto-injected `ui.*` QuickJS prelude (`ui.open`, `ui.frontWindow`, `ui.pageOutline`,
-  `ui.text`, `ui.clickSeq`, `ui.dismissDialogs`, `ui.setDocText`, `ui.finderItems`, `ui.webHeadings`)
+- Standalone `open_app` launching + `ui.*` lifecycle/exploration QuickJS prelude
 - Compact Pydantic JSON responses + lightweight phase tracing (`debug.log`).
 """
 
@@ -16,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import sys
 import time
 import uuid
@@ -37,6 +37,7 @@ from .decision_engine import (
     capture_window_screenshot_async,
     evaluate_answers,
     evaluate_choice,
+    launch_app_async,
     load_and_encode_image_with_size,
     open_url_async,
     resolve_candidate_windows_async,
@@ -58,13 +59,34 @@ logger = logging.getLogger("cua_decisions_mcp.server")
 
 SERVER_INSTRUCTIONS = (
     "Fast macOS CUA + Gemini Decisions gateway. Use `run_and_decide` for 1-turn execute+verify "
-    "(auto-injects `ui.*` helpers: ui.open, ui.frontWindow, ui.pageOutline, ui.text, "
-    "ui.clickSeq, ui.dismissDialogs, ui.setDocText, ui.finderItems, ui.webHeadings). "
+    "(auto-injects `ui.*`: frontWindow, windows, runningApps, pageOutline, open, hotkey, closeWindow, "
+    "closeAllWindows, quitApp, chromeTabs, closeChromeTabs, dismissDialogs, clickSeq, setDocText, "
+    "webHeadings, finderItems, text; supports standalone `open_app` or `open_url`). "
     "IMPORTANT: `questions` ONLY supports 'noul' (yes/no), 'choice' (criteria dict), or 'score' "
-    "(criteria list) — NEVER free-text ('text'). To inspect/explore an unknown page, pass "
-    "`questions=None` and return `await ui.pageOutline(app)` from `script`. "
-    "Use `find_and_act` for 1-turn AX-choice grounding and `decide_on_text(texts=[...])` for batched risk scoring."
+    "(criteria list) — NEVER free-text ('text'). To inspect an unknown page, pass `questions=None` "
+    "and return `await ui.pageOutline(app)`. Use `find_and_act` for 1-turn AX-choice grounding and "
+    "`decide_on_text(texts=[...])` for batched risk scoring."
 )
+
+_INTENT_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "into", "onto",
+    "click", "press", "tap", "select", "choose", "pick", "button", "item",
+    "element", "window", "app", "application", "please", "want", "need",
+})
+
+
+def _extract_intent_keywords(intent: str) -> list[str]:
+    """Extract informative lowercase keywords from a `find_and_act` intent string."""
+    tokens = re.findall(r"[a-zA-Z0-9åäöÅÄÖ]+", intent.lower())
+    seen: set[str] = set()
+    out: list[str] = []
+    for tok in tokens:
+        if len(tok) < 2 or tok in _INTENT_STOPWORDS or tok in seen:
+            continue
+        seen.add(tok)
+        out.append(tok)
+    return out[:12]
+
 
 _ENGINE: DecisionEngine | None = None
 _CUA_CLIENT: CuaDriverClient | None = None
@@ -509,11 +531,12 @@ async def _run_and_decide_impl(
 
     # 1. Optional inline safety guardrail (0 extra LLM turns!)
     if guardrail:
-        action_desc = guardrail_description or (
-            f"open_url={open_url!r} open_app={open_app!r}\nscript:\n{script}"
-            if open_url
-            else f"script:\n{script}"
-        )
+        if guardrail_description:
+            action_desc = guardrail_description
+        elif open_url or open_app:
+            action_desc = f"open_url={open_url!r} open_app={open_app!r}\nscript:\n{script}"
+        else:
+            action_desc = f"script:\n{script}"
         try:
             g_res = await engine.evaluate_guardrail_async(action_desc)
             guardrail_score = g_res.score
@@ -544,7 +567,7 @@ async def _run_and_decide_impl(
                 total_elapsed_ms=int((time.perf_counter() - t0) * 1000),
             )
 
-    # 2. Optional pre-step URL/path launch (eliminates separate shell `open` LLM turn)
+    # 2. Optional pre-step URL/path or standalone app launch (eliminates separate LLM turn)
     if open_url and open_url.strip():
         try:
             open_ms = await open_url_async(
@@ -561,6 +584,25 @@ async def _run_and_decide_impl(
                 passed=False,
                 escalate_to_vision=False,
                 escalation_reason=f"open_url failed: {exc}",
+                guardrail_score=guardrail_score,
+                total_elapsed_ms=int((time.perf_counter() - t0) * 1000),
+            )
+    elif open_app and open_app.strip():
+        try:
+            launch_ms = await launch_app_async(
+                open_app.strip(),
+                client=cua_client,
+                wait_ms=open_wait_ms,
+            )
+            trace_phase(trace_id, "open_app_done", app=open_app.strip(), ms=launch_ms)
+        except Exception as exc:
+            trace_phase(trace_id, "open_app_error", err=str(exc)[:160])
+            return RunAndDecideResult(
+                script_ok=False,
+                script_error=str(exc),
+                passed=False,
+                escalate_to_vision=False,
+                escalation_reason=f"open_app failed: {exc}",
                 guardrail_score=guardrail_score,
                 total_elapsed_ms=int((time.perf_counter() - t0) * 1000),
             )
@@ -646,7 +688,7 @@ async def _run_and_decide_impl(
     # Extract target window info from script return value if not explicitly passed
     target_pid = pid
     target_wid = window_id
-    target_app = app_name or open_app
+    target_app = app_name
     target_title: str | None = None
     if isinstance(script_res.value, dict):
         if target_pid is None and isinstance(script_res.value.get("pid"), int):
@@ -664,6 +706,9 @@ async def _run_and_decide_impl(
         raw_title = script_res.value.get("window_title") or script_res.value.get("title")
         if isinstance(raw_title, str) and raw_title.strip():
             target_title = raw_title.strip()
+
+    if target_app is None and open_app and open_app.strip():
+        target_app = open_app.strip()
 
     # 5. Fast-path: no visual verification requested (AX-only / extraction run)
     if not questions:
@@ -791,26 +836,25 @@ async def run_and_decide(
     auto_recover: bool = False,
     inject_prelude: bool = True,
 ) -> RunAndDecideResult:
-    """Execute a `cua-driver` JS `script` (+ optional `open_url`, inline `guardrail`,
+    """Execute a `cua-driver` JS `script` (+ optional `open_app`/`open_url`, inline `guardrail`,
     `auto_recover`, and `gemini-decision-2` visual verification) in ONE MCP call.
 
     Auto-injected `ui.*` helpers inside `script`:
-    - `ui.frontWindow(appOrPid)`, `ui.windows(appOrPid)` (filters ghost "Window" overlays)
-    - `ui.pageOutline(app)` (compact headings/inputs/buttons summary for unknown pages)
-    - `ui.open(bundleOrApp, urlOrPath?)`, `ui.text(el)`, `ui.dismissDialogs(app, regex?)`
-    - `ui.clickSeq(app, seq)`, `ui.setDocText(appOrBundle, text)`, `ui.webHeadings(app)`, `ui.finderItems(app)`
+    - Windows & apps: `ui.frontWindow(appOrPid)`, `ui.windows(appOrPid)`, `ui.runningApps(pat?)`, `ui.open(app, url?)`
+    - Lifecycle & tabs: `ui.hotkey(target, keys)`, `ui.closeWindow(win, {discard?})`, `ui.closeAllWindows(app, {discard?})`, `ui.quitApp(app, {discardUnsaved?})`, `ui.chromeTabs()`, `ui.closeChromeTabs(pat)`
+    - Inspection & UI: `ui.pageOutline(app)` (compact headings/inputs/buttons), `ui.text(el)`, `ui.dismissDialogs(app, rx?)`, `ui.clickSeq(app, seq)`, `ui.setDocText(app, text)`, `ui.webHeadings(app)`, `ui.finderItems(app)`
 
     `questions` schema (ONLY closed-form types — NO free-text `'text'`):
     - Noul (yes/no): `{"ok": {"question": "Is X visible?", "expected": true}}` (or `type: "noul"`)
     - Choice: `{"pick": {"type": "choice", "instructions": "...", "criteria": {"a": "...", "z_other": "None"}}}`
     - Score: `{"risk": {"type": "score", "instructions": "...", "criteria": ["1: Safe", ..., "5: Destructive"]}}`
-    - Omit `questions` (`None`) for AX-only extraction/exploration (e.g. `ui.pageOutline(app)`).
+    - Omit `questions` (`None`) for AX-only extraction/exploration (e.g. `ui.pageOutline(app)`). `open_app` works standalone or with `open_url`.
     """
     t0 = time.perf_counter()
     cfg = load_config()
     trace_id = f"rad-{uuid.uuid4().hex[:8]}"
 
-    # Fail fast on invalid question schemas BEFORE running open_url or script side effects
+    # Fail fast on invalid question schemas BEFORE running open_url/open_app or script side effects
     if questions is not None:
         try:
             questions = validate_decision_questions(questions)
@@ -940,18 +984,55 @@ async def find_and_act(
         )
 
     role_filter = role or ("textfield" if action in ("set_value", "type_text") else "button")
+    intent_kws = _extract_intent_keywords(intent)
+    enrich_tabs = role_filter.lower() in ("button", "axbutton") and bool(
+        re.search(r"\b(tab|flik|close|stäng)\b", intent, re.IGNORECASE)
+    )
+    cap = int(max(1, min(max_candidates, 30)))
+    tabs_expr = 'await app.query({ role: "radiobutton" })' if enrich_tabs else "[]"
     probe_script = (
         f"const app = await cua.getApp({{ pid: {int(r_pid)}, windowId: {int(r_wid)} }});\n"
         f"const els = await app.query({{ role: {json.dumps(role_filter)} }});\n"
+        f"const kws = {json.dumps(intent_kws)};\n"
+        f"const tabs = {tabs_expr};\n"
+        "const findTabFor = (f) => {\n"
+        "  if (!f || !tabs || !tabs.length) return '';\n"
+        "  const cx = f.x + (f.w || 0) / 2, cy = f.y + (f.h || 0) / 2;\n"
+        "  const hit = tabs.find(t => t && t.frame && cx >= t.frame.x - 4 && cx <= t.frame.x + t.frame.w + 4 && cy >= t.frame.y - 4 && cy <= t.frame.y + t.frame.h + 4);\n"
+        "  return hit ? ui.text(hit) : '';\n"
+        "};\n"
+        "const raw = [], labelCounts = {};\n"
+        "for (let i = 0; i < (els || []).length; i++) {\n"
+        "  const el = els[i];\n"
+        "  if (!el || !el.element_token) continue;\n"
+        "  let lbl = ui.text(el) || el.role || 'unnamed';\n"
+        "  const tabTitle = findTabFor(el.frame);\n"
+        "  if (tabTitle) lbl = lbl + ' (tab: ' + tabTitle + ')';\n"
+        "  const low = lbl.toLowerCase();\n"
+        "  let score = 0;\n"
+        "  for (const kw of kws) {\n"
+        "    if (low.includes(kw)) score += (low === kw ? 3 : 2);\n"
+        "  }\n"
+        "  if (tabTitle && score > 0) score += 2;\n"
+        "  raw.push({ token: el.element_token, label: lbl, role: el.role || '', frame: el.frame || null, score, idx: i });\n"
+        "}\n"
+        "raw.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));\n"
         "const out = [], seen = new Set();\n"
-        "for (const el of els) {\n"
-        "  if (!el.element_token) continue;\n"
-        "  const lbl = ui.text(el) || el.role || 'unnamed';\n"
-        "  const key = (el.role || '') + ':' + lbl;\n"
-        "  if (seen.has(key)) continue;\n"
+        "for (const item of raw) {\n"
+        "  let lbl = item.label;\n"
+        "  let key = item.role + ':' + lbl;\n"
+        "  if (seen.has(key)) {\n"
+        "    if (item.score > 0 && item.frame && (labelCounts[key] || 0) < 3) {\n"
+        "      labelCounts[key] = (labelCounts[key] || 0) + 1;\n"
+        "      lbl = lbl + ' @(' + Math.round(item.frame.x) + ',' + Math.round(item.frame.y) + ')';\n"
+        "      key = item.role + ':' + lbl;\n"
+        "    } else {\n"
+        "      continue;\n"
+        "    }\n"
+        "  }\n"
         "  seen.add(key);\n"
-        "  out.push({ token: el.element_token, label: lbl, role: el.role || '' });\n"
-        f"  if (out.length >= {int(max(1, min(max_candidates, 30)))}) break;\n"
+        "  out.push({ token: item.token, label: lbl, role: item.role });\n"
+        f"  if (out.length >= {cap}) break;\n"
         "}\n"
         "return out;"
     )

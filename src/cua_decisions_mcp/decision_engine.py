@@ -24,7 +24,7 @@ from PIL import Image
 
 from .config import CuaConfig, default_debug_log_path, load_config
 from .cua_client import CuaDriverClient
-from .js_prelude import adjust_script_error_line, inject_js_prelude
+from .js_prelude import add_script_error_hint, adjust_script_error_line, inject_js_prelude
 from .models import DecisionAnswer
 from .usage_stats import record_decision_usage
 
@@ -191,6 +191,7 @@ def _parse_cua_script_response(
     raw_text: str,
     wall_ms: int,
     line_offset: int = 0,
+    caller_script: str = "",
 ) -> CuaScriptResult:
     """Parse structured or text output from `cua-driver` `run_script` into `CuaScriptResult`."""
     if parsed is not None:
@@ -226,6 +227,7 @@ def _parse_cua_script_response(
                 str(err_obj or raw_text or "run_script failed"),
                 line_offset,
             ) or "run_script failed"
+        err_msg = add_script_error_hint(err_msg, caller_script) or err_msg
         return CuaScriptResult(
             ok=False,
             value=parsed.get("value"),
@@ -237,6 +239,7 @@ def _parse_cua_script_response(
 
     if is_error:
         err = adjust_script_error_line(raw_text or "run_script failed", line_offset)
+        err = add_script_error_hint(err, caller_script)
         return CuaScriptResult(
             ok=False,
             elapsed_ms=wall_ms,
@@ -290,6 +293,7 @@ def run_cua_script(
         raw_text=raw_text,
         wall_ms=wall_ms,
         line_offset=line_offset,
+        caller_script=script,
     )
 
 
@@ -322,7 +326,92 @@ async def run_cua_script_async(
         raw_text=raw_text,
         wall_ms=wall_ms,
         line_offset=line_offset,
+        caller_script=script,
     )
+
+
+async def launch_app_async(
+    app: str,
+    *,
+    client: CuaDriverClient,
+    wait_ms: int = 350,
+    timeout_s: float = 10.0,
+) -> int:
+    """Launch a macOS app via `cua-driver` `launch_app` (with `/usr/bin/open -a` fallback).
+
+    Handles standalone `open_app` calls in `run_and_decide` without requiring `open_url`.
+    When `launch_app` reports `window_ready=False`, polls `list_windows` briefly (up to
+    `max(wait_ms, 2000)` ms) so cold-launched / macOS Document Restoration windows
+    actually finish surfacing before `script` runs.
+    """
+    t0 = time.perf_counter()
+    target = app.strip()
+    is_bundle = "." in target and not target.endswith(".app") and not target.startswith("/")
+    payload: dict[str, Any] = {"bundle_id": target} if is_bundle else {"name": target}
+
+    is_err, parsed, raw_text, _ = await client.call_tool(
+        "launch_app", payload, timeout_s=timeout_s
+    )
+    launched_pid: int | None = None
+    window_ready = False
+    if not is_err and isinstance(parsed, dict):
+        if isinstance(parsed.get("pid"), int) and parsed["pid"] > 0:
+            launched_pid = parsed["pid"]
+        lstate = parsed.get("launch_state")
+        if isinstance(lstate, dict):
+            window_ready = bool(lstate.get("window_ready"))
+
+    if is_err:
+        logger.warning(
+            "cua-driver launch_app failed for %r (%s); falling back to /usr/bin/open -a",
+            target,
+            raw_text,
+        )
+        cmd = ["/usr/bin/open", "-b", target] if is_bundle else ["/usr/bin/open", "-a", target]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+        if proc.returncode != 0:
+            err = stderr_b.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"launch_app failed for {target!r}: {raw_text or err}")
+
+    def _has_real_onscreen_window(wins: Any) -> bool:
+        if not isinstance(wins, list):
+            return False
+        for w in wins:
+            if not isinstance(w, dict):
+                continue
+            if w.get("kind") == "window_sharing_indicator":
+                continue
+            if not w.get("is_on_screen"):
+                continue
+            bounds = w.get("bounds") or {}
+            if float(bounds.get("width", 0) or 0) <= 0 or float(bounds.get("height", 0) or 0) <= 0:
+                continue
+            title_low = str(w.get("title") or "").strip().lower()
+            if title_low in EXCLUDED_ACCESSORY_TITLES or title_low in GENERIC_GHOST_TITLES:
+                continue
+            return True
+        return False
+
+    if not window_ready and wait_ms > 0:
+        max_wait_s = min(max(wait_ms, 2000), 5000) / 1000.0
+        deadline = time.perf_counter() + max_wait_s
+        poll_payload: dict[str, Any] = {"pid": launched_pid} if launched_pid else {"app": target}
+        while time.perf_counter() < deadline:
+            await asyncio.sleep(0.15)
+            w_err, w_parsed, _, _ = await client.call_tool(
+                "list_windows", poll_payload, timeout_s=min(timeout_s, 3.0)
+            )
+            if not w_err and isinstance(w_parsed, dict) and _has_real_onscreen_window(w_parsed.get("windows")):
+                await asyncio.sleep(0.15)
+                break
+    elif wait_ms > 0:
+        await asyncio.sleep(min(wait_ms, 5000) / 1000.0)
+    return int((time.perf_counter() - t0) * 1000)
 
 
 async def open_url_async(
@@ -360,7 +449,8 @@ def rank_candidate_windows(
 ) -> list[tuple[int, int, str | None]]:
     """Return all visible matching windows ranked best-first.
 
-    Deprioritizes off-space windows, tiny utility overlays, empty titles, and
+    Skips `window_sharing_indicator` and accessory views, matches `bundle_id`, and
+    deprioritizes off-space windows, tiny utility overlays, empty titles, and
     Chrome/Electron ghost windows titled `"Window"`. Higher `z_index` is nearer front.
     """
     candidates: list[dict[str, Any]] = []
@@ -368,6 +458,8 @@ def rank_candidate_windows(
 
     for w in windows:
         if not isinstance(w, dict):
+            continue
+        if w.get("kind") == "window_sharing_indicator":
             continue
         if pid is not None and w.get("pid") != pid:
             continue
@@ -379,7 +471,19 @@ def rank_candidate_windows(
             continue
         if target_lower is not None:
             w_app = str(w.get("app_name") or "").strip().lower()
-            if w_app != target_lower and target_lower not in w_app:
+            w_bundle = str(w.get("bundle_id") or "").strip().lower()
+            alt_suffix = (
+                target_lower.rsplit(".", 1)[-1]
+                if ("." in target_lower and not target_lower.endswith(".app"))
+                else None
+            )
+            matched = (
+                w_app == target_lower
+                or target_lower in w_app
+                or (bool(w_bundle) and w_bundle == target_lower)
+                or (alt_suffix is not None and (w_app == alt_suffix or alt_suffix in w_app))
+            )
+            if not matched:
                 continue
         candidates.append(w)
 
@@ -407,7 +511,6 @@ def rank_candidate_windows(
             else 1
         )
         z_raw = w.get("z_index")
-        # Higher z_index = nearer front -> negate for min()
         z_val = -int(z_raw) if isinstance(z_raw, (int, float)) else 999999
         return (exact_app, on_screen, on_space, layer_val, title_rank, area_rank, z_val)
 
@@ -450,6 +553,8 @@ def resolve_target_window_info(
     payload: dict[str, Any] = {}
     if pid is not None:
         payload["pid"] = pid
+    elif app_name and app_name.strip():
+        payload["app"] = app_name.strip()
 
     proc, _ = _run_cua_cli(
         tool="list_windows",
@@ -487,6 +592,8 @@ async def resolve_candidate_windows_async(
     payload: dict[str, Any] = {}
     if pid is not None:
         payload["pid"] = pid
+    elif app_name and app_name.strip():
+        payload["app"] = app_name.strip()
 
     is_err, parsed, raw_text, _ = await client.call_tool(
         "list_windows", payload, timeout_s=timeout_s

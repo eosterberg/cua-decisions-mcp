@@ -23,16 +23,17 @@ from cua_decisions_mcp.decision_engine import (
     evaluate_noul,
     evaluate_score,
     extract_expected_noul,
+    launch_app_async,
     load_and_encode_image,
     normalize_decision_questions,
     rank_candidate_windows,
     resolve_target_window,
-    resolve_target_window_info,
     select_best_window,
 )
 from cua_decisions_mcp.js_prelude import (
     JS_PRELUDE,
     JS_PRELUDE_LINES,
+    add_script_error_hint,
     adjust_script_error_line,
     inject_js_prelude,
 )
@@ -42,6 +43,7 @@ from cua_decisions_mcp.models import (
     DecisionResult,
 )
 from cua_decisions_mcp.server import (
+    _extract_intent_keywords,
     capture_and_decide,
     decide_on_image,
     decide_on_text,
@@ -325,7 +327,7 @@ def test_load_and_encode_image_jpeg_passthrough_skips_reencode(tmp_path: Path) -
     assert encoded == raw_bytes
 
 
-# --- Window Ranking (ghost windows & z_index) ---
+# --- Window Ranking (ghost windows, sharing indicator, bundle IDs & z_index) ---
 
 
 def test_resolve_target_window_prefers_higher_z_index_and_excludes_accessory() -> None:
@@ -533,17 +535,15 @@ def test_decision_engine_evaluate_image_and_text() -> None:
 
 
 def test_decision_engine_async_enforces_timeout() -> None:
-    async def _slow_create(**_kwargs):
-        await asyncio.sleep(5.0)
+    mock_client = _make_async_mock_client()
 
-    mock_client = MagicMock()
-    mock_client.aio.decisions.create = _slow_create
+    async def _timeout_wait_for(coro, timeout):  # noqa: ARG001
+        coro.close()
+        raise asyncio.TimeoutError
 
-    cfg = CuaConfig(gemini_api_key="test-key", decisions_timeout_s=0.05)
+    cfg = CuaConfig(gemini_api_key="test-key", decisions_timeout_s=1.0)
     engine = DecisionEngine(config=cfg, client=mock_client)
-    # Force low timeout via monkeypatching max(1.0, ...) not blocking test -> test with 1.0s?
-    # Better: patch asyncio.wait_for to raise TimeoutError immediately
-    with patch("cua_decisions_mcp.decision_engine.asyncio.wait_for", side_effect=asyncio.TimeoutError):
+    with patch("cua_decisions_mcp.decision_engine.asyncio.wait_for", side_effect=_timeout_wait_for):
         with pytest.raises(RuntimeError, match="Gemini Decisions API timed out"):
             asyncio.run(
                 engine.evaluate_text_async(
@@ -1083,3 +1083,163 @@ def test_dotenv_loading_and_env_precedence(tmp_path: Path) -> None:
         assert cfg.decision_model == "gemini-decision-2"
         assert cfg.default_confidence_threshold == 0.80
         assert cfg.gemini_api_key == "from-env"
+
+
+# --- Regressions from f5818789 macOS control incident ---
+
+
+def test_run_and_decide_launches_standalone_open_app_without_open_url() -> None:
+    script_res = CuaScriptResult(
+        ok=True,
+        value={"closed": ["Untitled.rtf"], "remainingCount": 0},
+        elapsed_ms=140,
+        driver_calls=4,
+    )
+    with (
+        patch("cua_decisions_mcp.server.launch_app_async", new=AsyncMock(return_value=420)) as mock_launch,
+        patch("cua_decisions_mcp.server.open_url_async", new=AsyncMock()) as mock_open_url,
+        patch("cua_decisions_mcp.server.run_cua_script_async", new=AsyncMock(return_value=script_res)),
+    ):
+        res = asyncio.run(
+            run_and_decide(
+                open_app="TextEdit",
+                open_wait_ms=800,
+                script="return await ui.closeAllWindows('TextEdit', {discard: true});",
+                questions=None,
+            )
+        )
+
+    assert res.script_ok is True
+    assert res.passed is True
+    mock_open_url.assert_not_called()
+    mock_launch.assert_awaited_once()
+    assert mock_launch.call_args.args[0] == "TextEdit"
+    assert mock_launch.call_args.kwargs["wait_ms"] == 800
+
+
+def test_launch_app_async_uses_name_or_bundle_id() -> None:
+    fake_client = MagicMock()
+    fake_client.call_tool = AsyncMock(return_value=(False, {"pid": 123}, "ok", 50))
+
+    asyncio.run(launch_app_async("TextEdit", client=fake_client, wait_ms=0))
+    assert fake_client.call_tool.call_args_list[0].args == ("launch_app", {"name": "TextEdit"})
+
+    asyncio.run(launch_app_async("com.apple.TextEdit", client=fake_client, wait_ms=0))
+    assert fake_client.call_tool.call_args_list[1].args == ("launch_app", {"bundle_id": "com.apple.TextEdit"})
+
+
+def test_select_best_window_skips_sharing_indicator_and_matches_bundle_id() -> None:
+    windows = [
+        {
+            "app_name": "TextEdit",
+            "pid": 200,
+            "window_id": 1,
+            "title": "Sharing Indicator",
+            "kind": "window_sharing_indicator",
+            "bounds": {"width": 100.0, "height": 30.0},
+            "is_on_screen": True,
+            "on_current_space": True,
+            "z_index": 99,
+        },
+        {
+            "app_name": "TextEdit",
+            "pid": 200,
+            "window_id": 2,
+            "title": "Untitled.rtf",
+            "bounds": {"width": 600.0, "height": 400.0},
+            "is_on_screen": True,
+            "on_current_space": True,
+            "z_index": 5,
+        },
+    ]
+    pid, wid, title = select_best_window(windows, app_name="com.apple.TextEdit")
+    assert (pid, wid, title) == (200, 2, "Untitled.rtf")
+
+
+def test_add_script_error_hint_for_common_cua_typeerrors() -> None:
+    script_kill = "const apps = await cua.listApps();\nawait cua.killApp({ pid: 1 });"
+    h1 = add_script_error_hint("(line 2) TypeError: not a function", script_kill)
+    assert h1 is not None and "ui.quitApp" in h1
+
+    script_hk = "await cua.hotkey(['command', 'w']);"
+    h2 = add_script_error_hint("(line 1) TypeError: not a function", script_hk)
+    assert h2 is not None and "ui.hotkey" in h2
+
+    script_tab = "const btns = await tab.query({ role: 'button' });"
+    h3 = add_script_error_hint("(line 1) TypeError: not a function", script_tab)
+    assert h3 is not None and "element_token" in h3 and "closeChromeTabs" in h3
+
+
+def test_js_prelude_fixes_open_and_exposes_lifecycle_helpers() -> None:
+    assert "{ name: bundleOrApp }" in JS_PRELUDE
+    assert "{ app: bundleOrApp }" not in JS_PRELUDE
+    for helper in (
+        "async runningApps(",
+        "async hotkey(",
+        "async closeWindow(",
+        "async closeAllWindows(",
+        "async quitApp(",
+        "async chromeTabs(",
+        "async closeChromeTabs(",
+    ):
+        assert helper in JS_PRELUDE
+    assert "window_sharing_indicator" in JS_PRELUDE
+
+
+def test_find_and_act_enriches_and_prioritizes_tab_close_buttons() -> None:
+    kws = _extract_intent_keywords("Click the close button on the Aftonbladet tab in Google Chrome")
+    assert "close" in kws
+    assert "aftonbladet" in kws
+    assert "tab" in kws
+    assert "click" not in kws
+
+    mock_client = _make_async_mock_client(
+        return_value=_mock_decision_response(
+            {
+                "pick": SimpleNamespace(
+                    type="choice",
+                    choice="e00",
+                    confidence=0.98,
+                    probabilities={"e00": 0.98, "e01": 0.01, "z_other": 0.01},
+                )
+            },
+            tokens=150,
+        )
+    )
+    engine = DecisionEngine(config=CuaConfig(gemini_api_key="test-key"), client=mock_client)
+    probe_res = CuaScriptResult(
+        ok=True,
+        value=[
+            {"token": "s1:105", "label": "Close (tab: Aftonbladet)", "role": "AXButton"},
+            {"token": "s1:3", "label": "Back", "role": "AXButton"},
+        ],
+    )
+    act_res = CuaScriptResult(ok=True, value=True)
+
+    with (
+        patch("cua_decisions_mcp.server._get_engine", return_value=engine),
+        patch(
+            "cua_decisions_mcp.server.resolve_target_window_info_async",
+            new=AsyncMock(return_value=(1239, 276, "Aftonbladet")),
+        ),
+        patch(
+            "cua_decisions_mcp.server.run_cua_script_async",
+            new=AsyncMock(side_effect=[probe_res, act_res]),
+        ) as mock_run,
+        patch("cua_decisions_mcp.decision_engine.record_decision_usage"),
+    ):
+        res = asyncio.run(
+            find_and_act(
+                intent="Click the close button on the Aftonbladet tab in Google Chrome",
+                pid=1239,
+                window_id=276,
+                action="click",
+            )
+        )
+
+    assert res.acted is True
+    assert res.passed is True
+    assert res.chosen_label == "Close (tab: Aftonbladet)"
+    probe_script_sent = mock_run.call_args_list[0].kwargs["script"]
+    assert 'role: "radiobutton"' in probe_script_sent
+    assert '"aftonbladet"' in probe_script_sent

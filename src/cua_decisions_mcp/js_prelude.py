@@ -1,9 +1,11 @@
 """Battle-tested QuickJS helper prelude (`ui.*`) auto-injected into `run_script`.
 
 Eliminates repetitive, bug-prone LLM boilerplate (window filtering, Chrome/Electron
-ghost windows titled "Window", inverted z_index sorting, O(N) button re-query loops,
-compact page inspection via `ui.pageOutline`, and modal dismissal) while keeping
-LLM output tokens minimal.
+ghost windows titled "Window", sharing indicators, inverted z_index sorting, O(N)
+button re-query loops, compact page inspection via `ui.pageOutline`, unlabeled
+macOS AXCloseButton / windowless app quit / Document Restoration autosave traps,
+Chrome tab closing, and TextEdit 0-window / focus races) while keeping LLM output
+tokens minimal.
 """
 
 from __future__ import annotations
@@ -15,23 +17,43 @@ JS_PRELUDE = r"""const ui = {
     if (!el) return "";
     return String(el.label || el.title || el.value || el.description || el.text || "").trim();
   },
+  _isBundleId(s) {
+    return typeof s === "string" && s.includes(".") && !s.endsWith(".app") && !s.startsWith("/");
+  },
+  async runningApps(nameOrPattern) {
+    const apps = (await cua.listApps()) || [];
+    const live = apps.filter(a => a && a.running && typeof a.pid === "number" && a.pid > 0);
+    if (nameOrPattern === undefined || nameOrPattern === null) return live;
+    if (typeof nameOrPattern === "number") return live.filter(a => a.pid === nameOrPattern);
+    if (nameOrPattern instanceof RegExp) {
+      return live.filter(a => nameOrPattern.test(String(a.name || "")) || nameOrPattern.test(String(a.bundle_id || "")));
+    }
+    const needle = String(nameOrPattern).trim().toLowerCase();
+    if (!needle) return live;
+    const exact = live.filter(a => String(a.name || "").trim().toLowerCase() === needle || String(a.bundle_id || "").trim().toLowerCase() === needle);
+    if (exact.length > 0) return exact;
+    return live.filter(a => String(a.name || "").trim().toLowerCase().includes(needle) || String(a.bundle_id || "").trim().toLowerCase().includes(needle));
+  },
   async windows(appOrPid, opts) {
     const o = opts || {};
-    const payload = typeof appOrPid === "number" ? { pid: appOrPid } : {};
+    const payload = typeof appOrPid === "number"
+      ? { pid: appOrPid }
+      : (typeof appOrPid === "string" && appOrPid.trim() ? { app: appOrPid.trim() } : {});
     const res = await cua.call("list_windows", payload);
     const all = (res && res.windows) || [];
-    const needle = typeof appOrPid === "string" ? appOrPid.trim().toLowerCase() : null;
+    const needle = (typeof appOrPid === "string" && !this._isBundleId(appOrPid.trim())) ? appOrPid.trim().toLowerCase() : null;
     const excl = new Set(["save panel accessory view"].concat((o.excludeTitles || []).map(s => String(s).toLowerCase())));
     const ghostTitles = new Set(["window", "item-0", "statusindicator"]);
     const filtered = all.filter(w => {
       if (!w) return false;
+      if (w.kind === "window_sharing_indicator") return false;
       const b = w.bounds || {};
       if (!(b.width > 0 && b.height > 0)) return false;
       if (!o.includeOffscreen && !w.is_on_screen) return false;
       const tLow = String(w.title || "").trim().toLowerCase();
       if (excl.has(tLow)) return false;
       if (typeof appOrPid === "number" && w.pid !== appOrPid) return false;
-      if (needle) {
+      if (needle && !payload.app) {
         const an = String(w.app_name || "").trim().toLowerCase();
         if (an !== needle && !an.includes(needle)) return false;
       }
@@ -122,27 +144,286 @@ JS_PRELUDE = r"""const ui = {
     return result;
   },
   async open(bundleOrApp, urlOrPath, waitMs) {
-    const args = bundleOrApp.includes(".") ? { bundle_id: bundleOrApp } : { app: bundleOrApp };
+    const args = this._isBundleId(bundleOrApp) ? { bundle_id: bundleOrApp } : { name: bundleOrApp };
     if (urlOrPath) {
       const u = String(urlOrPath);
       args.urls = [u.startsWith("/") ? ("file://" + encodeURI(u)) : u];
     }
     await cua.call("launch_app", args);
-    if (waitMs !== 0) await cua.sleep(waitMs || 300);
+    if (waitMs !== 0) await cua.sleep(waitMs || 350);
     return await cua.getApp(bundleOrApp);
   },
+  async hotkey(target, keys, opts) {
+    const o = opts || {};
+    let pid = null, wid = null;
+    if (typeof target === "number") {
+      pid = target;
+      const w = await this.frontWindow(pid);
+      if (w) wid = w.window_id;
+    } else if (typeof target === "string") {
+      const w = await this.frontWindow(target);
+      if (w) { pid = w.pid; wid = w.window_id; }
+      else {
+        const live = await this.runningApps(target);
+        if (live.length > 0) pid = live[0].pid;
+      }
+    } else if (target && typeof target === "object") {
+      pid = target.pid || null;
+      wid = target.window_id || target.windowId || null;
+      if (pid && !wid) {
+        const w = await this.frontWindow(pid);
+        if (w) wid = w.window_id;
+      }
+    }
+    if (!pid) throw new Error("ui.hotkey: could not resolve target pid");
+    const args = { pid, keys };
+    if (wid) args.window_id = wid;
+    if (o.delivery_mode) args.delivery_mode = o.delivery_mode;
+    try {
+      return await cua.call("hotkey", args);
+    } catch (e) {
+      if (o.foregroundFallback !== false && wid && args.delivery_mode !== "foreground") {
+        return await cua.call("hotkey", { pid, window_id: wid, keys, delivery_mode: "foreground" });
+      }
+      throw e;
+    }
+  },
   async dismissDialogs(app, pattern, maxRounds) {
-    const rx = pattern instanceof RegExp ? pattern : /^(don't save|spara inte|delete|radera|new document|nytt dokument|godkänn alla|accept all)$/i;
+    const rx = pattern instanceof RegExp ? pattern : /^(don't save|spara inte|delete|radera|revert changes|discard|new document|nytt dokument|godkänn alla|accept all)$/i;
     const clicked = [];
     for (let r = 0; r < (maxRounds || 2); r++) {
       const btns = await app.query({ role: "button" });
-      const hit = btns.find(b => rx.test(this.text(b)));
+      const hit = btns.find(b => b && b.element_token && rx.test(this.text(b)));
       if (!hit) break;
       await app.click(hit.element_token);
       clicked.push(this.text(hit));
-      await cua.sleep(150);
+      await cua.sleep(180);
     }
     return clicked;
+  },
+  async closeWindow(winOrApp, opts) {
+    const o = opts || {};
+    let w = null;
+    if (typeof winOrApp === "string" || typeof winOrApp === "number") {
+      w = await this.frontWindow(winOrApp);
+    } else if (winOrApp && typeof winOrApp === "object") {
+      const pid = winOrApp.pid;
+      const wid = winOrApp.window_id || winOrApp.windowId;
+      if (pid && wid) w = { pid, window_id: wid, title: winOrApp.title || "" };
+      else if (pid) w = await this.frontWindow(pid);
+    }
+    if (!w) return { closed: false, reason: "window_not_found" };
+    const discardRx = o.dismissPattern instanceof RegExp
+      ? o.dismissPattern
+      : /^(don't save|spara inte|delete|radera|revert changes|discard)$/i;
+    const wApp = await cua.getApp({ pid: w.pid, windowId: w.window_id });
+    const dismissed = [];
+    const sendClose = async (mode) => {
+      const args = { pid: w.pid, window_id: w.window_id, keys: ["cmd", "w"] };
+      if (mode) args.delivery_mode = mode;
+      await cua.call("hotkey", args);
+    };
+    const handleSheet = async () => {
+      if (!o.discard) return;
+      try {
+        const d = await this.dismissDialogs(wApp, discardRx, 2);
+        for (const x of d) dismissed.push(x);
+      } catch (_) {}
+    };
+    let usedForeground = false;
+    try {
+      await sendClose(o.delivery_mode || undefined);
+    } catch (_) {
+      usedForeground = true;
+      try { await sendClose("foreground"); } catch (_) {}
+    }
+    await cua.sleep(220);
+    await handleSheet();
+    await cua.sleep(180);
+    let stillOpen = (await this.windows(w.pid)).some(x => x.window_id === w.window_id);
+    if (stillOpen && !usedForeground) {
+      try {
+        await sendClose("foreground");
+        await cua.sleep(220);
+        await handleSheet();
+        await cua.sleep(180);
+      } catch (_) {}
+      stillOpen = (await this.windows(w.pid)).some(x => x.window_id === w.window_id);
+    }
+    return { closed: !stillOpen, window_id: w.window_id, title: w.title || "", dismissed };
+  },
+  async closeAllWindows(appOrPid, opts) {
+    const o = opts || {};
+    const maxWins = o.maxWindows || 20;
+    const closed = [];
+    const failedIds = new Set();
+    for (let i = 0; i < maxWins; i++) {
+      const ws = await this.windows(appOrPid);
+      const next = ws.find(w => !failedIds.has(w.window_id));
+      if (!next) break;
+      const res = await this.closeWindow(next, o);
+      if (res.closed) {
+        closed.push({ window_id: next.window_id, title: next.title || "", dismissed: res.dismissed || [] });
+      } else {
+        failedIds.add(next.window_id);
+      }
+    }
+    const remaining = await this.windows(appOrPid);
+    return { closed, remainingCount: remaining.length, remaining: remaining.map(w => ({ window_id: w.window_id, title: w.title || "" })) };
+  },
+  async quitApp(appOrPid, opts) {
+    const o = opts || {};
+    const live = await this.runningApps(appOrPid);
+    if (live.length === 0) {
+      return { quit: true, alreadyClosed: true, app: appOrPid };
+    }
+    const info = live[0];
+    const discard = Boolean(o.discardUnsaved || o.discard);
+    let closedWindows = [];
+    if (discard || o.closeWindowsFirst) {
+      const cw = await this.closeAllWindows(info.pid, { discard, dismissPattern: o.dismissPattern });
+      closedWindows = cw.closed;
+      await cua.sleep(150);
+    }
+    let stillRunning = (await this.runningApps(info.pid)).length > 0;
+    if (!stillRunning) {
+      return { quit: true, pid: info.pid, name: info.name, closedWindows };
+    }
+    let w = await this.frontWindow(info.pid);
+    if (!w) {
+      try {
+        await cua.call("launch_app", info.bundle_id ? { bundle_id: info.bundle_id } : { name: info.name });
+        await cua.sleep(300);
+        w = await this.frontWindow(info.pid);
+      } catch (_) {}
+    }
+    if (w) {
+      try {
+        await cua.call("hotkey", { pid: info.pid, window_id: w.window_id, keys: ["cmd", "q"] });
+      } catch (_) {
+        try {
+          await cua.call("hotkey", { pid: info.pid, window_id: w.window_id, keys: ["cmd", "q"], delivery_mode: "foreground" });
+        } catch (_) {}
+      }
+      await cua.sleep(250);
+      if (discard) {
+        const postWins = await this.windows(info.pid);
+        for (const pw of postWins) {
+          try {
+            const pApp = await cua.getApp({ pid: info.pid, windowId: pw.window_id });
+            await this.dismissDialogs(pApp, o.dismissPattern || /^(don't save|spara inte|delete|radera|revert changes|discard|quit|avsluta)$/i, 2);
+          } catch (_) {}
+        }
+      }
+    }
+    for (let k = 0; k < 3; k++) {
+      stillRunning = (await this.runningApps(info.pid)).length > 0;
+      if (!stillRunning) break;
+      await cua.sleep(200);
+    }
+    return { quit: !stillRunning, pid: info.pid, name: info.name, closedWindows };
+  },
+  async chromeTabs(winOrApp) {
+    const wins = (winOrApp && typeof winOrApp === "object" && (winOrApp.window_id || winOrApp.windowId))
+      ? [{ pid: winOrApp.pid, window_id: winOrApp.window_id || winOrApp.windowId, title: winOrApp.title || "" }]
+      : await this.windows(typeof winOrApp === "string" || typeof winOrApp === "number" ? winOrApp : "Google Chrome");
+    const out = [];
+    for (const w of wins) {
+      const app = await cua.getApp({ pid: w.pid, windowId: w.window_id });
+      const tabs = await app.query({ role: "radiobutton" });
+      for (const t of tabs) {
+        if (!t || !t.element_token) continue;
+        const title = this.text(t);
+        if (!title) continue;
+        out.push({
+          pid: w.pid,
+          window_id: w.window_id,
+          window_title: w.title || "",
+          title,
+          selected: Boolean(t.selected),
+          pinned: /pinned/i.test(title) || Boolean(t.frame && t.frame.w > 0 && t.frame.w <= 48),
+          element_token: t.element_token,
+          frame: t.frame || null
+        });
+      }
+    }
+    return out;
+  },
+  async closeChromeTabs(match, opts) {
+    const o = opts || {};
+    const rx = match instanceof RegExp ? match : new RegExp(String(match).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    const maxClose = o.maxClose || 20;
+    const appName = o.app || "Google Chrome";
+    const wins = await this.windows(appName);
+    const closed = [];
+    const containsFrame = (outer, inner) => {
+      if (!outer || !inner) return false;
+      const cx = inner.x + (inner.w || 0) / 2, cy = inner.y + (inner.h || 0) / 2;
+      return cx >= outer.x - 4 && cx <= outer.x + outer.w + 4 && cy >= outer.y - 4 && cy <= outer.y + outer.h + 4;
+    };
+    const findTabCloseBtn = async (app, tabFrame) => {
+      let btns = await app.query({ role: "button", name: "Close" });
+      if (!btns || btns.length === 0) btns = await app.query({ role: "button", name: "Stäng" });
+      const exact = (btns || []).filter(b => b && b.element_token && /^(close|stäng)$/i.test(this.text(b)));
+      if (tabFrame) {
+        const inside = exact.find(b => containsFrame(tabFrame, b.frame));
+        if (inside) return inside;
+      }
+      return exact.length === 1 ? exact[0] : null;
+    };
+    for (const w of wins) {
+      let stuck = 0;
+      for (let i = 0; i < maxClose && closed.length < maxClose; i++) {
+        let app;
+        try { app = await cua.getApp({ pid: w.pid, windowId: w.window_id }); } catch (_) { break; }
+        let tabs;
+        try { tabs = await app.query({ role: "radiobutton" }); } catch (_) { break; }
+        const matches = (tabs || []).filter(t => {
+          if (!t || !t.element_token) return false;
+          const lbl = this.text(t);
+          if (!lbl || !rx.test(lbl)) return false;
+          const isPinned = /pinned/i.test(lbl) || Boolean(t.frame && t.frame.w > 0 && t.frame.w <= 48);
+          if (isPinned && !o.includePinned) return false;
+          return true;
+        });
+        if (matches.length === 0) break;
+        let target = matches.find(t => t.selected) || matches[0];
+        const title = this.text(target);
+        if (!target.selected) {
+          await app.click(target.element_token);
+          await cua.sleep(140);
+          try {
+            const refreshed = await app.query({ role: "radiobutton" });
+            const sel = (refreshed || []).find(t => t && t.selected && rx.test(this.text(t)));
+            if (sel) target = sel;
+          } catch (_) {}
+        }
+        const closeBtn = await findTabCloseBtn(app, target.frame);
+        let method = "close_btn";
+        if (closeBtn) {
+          await app.click(closeBtn.element_token);
+        } else {
+          method = "hotkey_fg";
+          await cua.call("hotkey", { pid: w.pid, window_id: w.window_id, keys: ["cmd", "w"], delivery_mode: "foreground" });
+        }
+        await cua.sleep(180);
+        closed.push({ window_id: w.window_id, title, method });
+        try {
+          const afterTabs = await app.query({ role: "radiobutton" });
+          const afterCount = (afterTabs || []).filter(t => t && rx.test(this.text(t))).length;
+          if (afterCount >= matches.length) {
+            stuck++;
+            if (stuck >= 2) break;
+          } else {
+            stuck = 0;
+          }
+        } catch (_) {
+          break;
+        }
+      }
+    }
+    const remainingTabs = (await this.chromeTabs(appName)).filter(t => rx.test(t.title) && (o.includePinned || !t.pinned));
+    return { closed, remainingCount: remainingTabs.length, remaining: remainingTabs.map(t => ({ window_id: t.window_id, title: t.title })) };
   },
   async clickSeq(app, sequence, opts) {
     const o = opts || {};
@@ -217,12 +498,7 @@ JS_PRELUDE = r"""const ui = {
         if (!newIds.has(w.window_id)) continue;
         if (afterNew.length <= 1) break;
         try {
-          const wApp = await cua.getApp({ pid: app.pid, windowId: w.window_id });
-          const closeBtn = (await wApp.query({ role: "button" })).find(b => /close|stäng/i.test(this.text(b)));
-          if (closeBtn) await wApp.click(closeBtn.element_token);
-          else await cua.call("click", { pid: app.pid, window_id: w.window_id, button: "left", x: 14, y: 14 });
-          await cua.sleep(180);
-          await this.dismissDialogs(app, /^(don't save|spara inte|delete|radera)$/i, 1);
+          await this.closeWindow(w, { discard: true });
         } catch (_) {}
       }
     }
@@ -312,3 +588,35 @@ def adjust_script_error_line(error_msg: str | None, line_offset: int) -> str | N
         return f"prelude line {raw_line}"
 
     return _LINE_ERR_RE.sub(_sub, error_msg)
+
+
+def add_script_error_hint(error_msg: str | None, script: str) -> str | None:
+    """Append a concise 1-line API hint when a script hits common `cua.*` TypeErrors."""
+    if not error_msg or "not a function" not in error_msg:
+        return error_msg
+
+    line_match = _LINE_ERR_RE.search(error_msg)
+    target_snippet = script
+    if line_match and "prelude line" not in error_msg:
+        lines = script.splitlines()
+        idx = int(line_match.group(1)) - 1
+        if 0 <= idx < len(lines):
+            target_snippet = lines[idx]
+
+    hints: list[str] = []
+    if "cua.killApp" in target_snippet:
+        hints.append("cua.killApp does not exist; use `await ui.quitApp(appName, {discardUnsaved: true})`")
+    if "cua.hotkey" in target_snippet:
+        hints.append("cua.hotkey does not exist; use `await ui.hotkey(winOrApp, ['cmd','w'])` or `await app.hotkey(['cmd','w'])`")
+    if re.search(
+        r"\b(?!app\b|target\b|wApp\b|pApp\b)[A-Za-z_$][\w$]*\.(query|click|doubleClick|setValue|typeText)\s*\(",
+        target_snippet,
+    ):
+        hints.append(
+            "elements from app.query() are plain objects; call `app.click(el.element_token)` and "
+            "`app.query(...)` on the app handle (for Chrome tabs use `ui.closeChromeTabs(pattern)`)"
+        )
+
+    if not hints:
+        return error_msg
+    return f"{error_msg} | Hint: {'; '.join(hints)}."
