@@ -20,6 +20,18 @@ Tests were run in **Antigravity**. In the test run, **Gemini 4 Hydrogen on low e
 
 > Across the 5-task run (5/5 PASS), `gemini-decision-2` consumed **2,344 input tokens** total (**\$0.000234** at \$0.10/1M across 5 calls, avg **613 ms**) to offload all visual verification and batched risk scoring out of the main LLM context. Compared to the earlier `gemini-decision-2` v1 baseline (72.0s • 21 turns • 7,668 out tokens), the persistent `cua-driver` MCP client + auto-injected `ui.*` JS prelude + compact responses cut wall-clock time by **-34.7%** and output tokens by **-39.7%**.
 
+### Complex Multi-Step Suite (`tests/BENCHMARK_COMPLEX.md`, Gemini 4 Hydrogen Low)
+
+| Task | `cua-driver` only (Control) | `cua-decisions-mcp` (`gemini-decision-2`) | Delta |
+| :--- | :--- | :--- | :--- |
+| **C1. OAuth Web Form** (modal, 4 fields, checkbox, verify) | PASS • ~44s • 26 entries • ≥1 screenshot | PASS • ~55s • **16 entries** • **0 screenshots** (1,323 dec tok) | **-38% steps** • 0 vision tok in LLM |
+| **C2. Cross-App** (Chrome HN → TextEdit list, verify) | PASS • ~58s • 40 entries • ≥1 screenshot | PASS • **~41s** • **22 entries** • **0 screenshots** (616 dec tok) | **-29% time** • **-45% steps** |
+| **C3. System Settings** (navigate & inspect Appearance) | PASS • ~16s • 13 entries • ≥1 screenshot | PASS • ~23s • **10 entries** • **0 screenshots** (675 dec tok) | **-23% steps** • 0 vision tok in LLM |
+| **C4. Safety Guardrail** (create safe file, block `rm -rf`) | PASS • ~12s • 6 entries • 0 screenshots | PASS • **~10s** • 6 entries • 0 screenshots | Blocked safely |
+| **Total (C1–C4)** | **4/4 PASS** • ~130s • 85 entries • ≥3 screenshots | **4/4 PASS** • ~129s • **54 entries** • **0 screenshots** | **-36.5% steps** • **$0.00026** Decisions cost |
+
+> Same-session A/B run on `feat/v3-reliability-and-benchmarks` (4/4 PASS both variants). Across C1–C4, `gemini-decision-2` used **2,614 input tokens** (**$0.000261** at $0.10/1M across 4 calls, avg **757 ms**), saving an estimated ~5,481 direct LLM vision tokens (~14,943 with 3× multi-turn context) and cutting total transcript steps by **-36.5%**.
+
 ## Tools
 
 - `run_and_decide` — Unified async gateway: executes a `cua-driver` JS `run_script` (with auto-injected `ui.*` helpers: `ui.setDocText`, `ui.clickSeq`, `ui.finderItems`, `ui.webHeadings`, `ui.frontWindow`, `ui.open`, `ui.dismissDialogs`, `ui.text`), optional `open_url` pre-step, optional inline `guardrail=True` (`score` gate with 0 extra LLM turns), optional `capture_before=True` visual diff, optional `auto_recover=True` 1-step Decisions-guided modal dismissal, and optional visual verification (`questions=None` skips screenshots for AX-only runs).
