@@ -25,11 +25,13 @@ from cua_decisions_mcp.decision_engine import (
     extract_expected_noul,
     load_and_encode_image,
     normalize_decision_questions,
+    rank_candidate_windows,
     resolve_target_window,
     resolve_target_window_info,
     select_best_window,
 )
 from cua_decisions_mcp.js_prelude import (
+    JS_PRELUDE,
     JS_PRELUDE_LINES,
     adjust_script_error_line,
     inject_js_prelude,
@@ -150,7 +152,7 @@ def test_evaluate_answers_scales_score_limit_by_criteria_count() -> None:
     assert "1.10" in reason
 
 
-# --- Normalization, Prelude & Compact Serialization ---
+# --- Normalization, Validation, Prelude & Compact Serialization ---
 
 
 def test_normalize_decision_questions_shorthand() -> None:
@@ -192,10 +194,55 @@ def test_normalize_decision_questions_score_shorthand() -> None:
     assert len(norm["risk"]["criteria"]) == 5
 
 
+def test_normalize_decision_questions_maps_bool_and_rejects_text() -> None:
+    mapped = normalize_decision_questions(
+        {"is_logged_in": {"type": "bool", "instructions": "Logged in?"}}
+    )
+    assert mapped["is_logged_in"]["type"] == "noul"
+
+    with pytest.raises(ValueError, match="Unsupported question type 'text'"):
+        normalize_decision_questions(
+            {
+                "is_logged_in": {"type": "bool", "instructions": "Logged in?"},
+                "page_summary": {"type": "text", "instructions": "Describe the page."},
+            }
+        )
+
+
+def test_run_and_decide_fails_fast_on_invalid_text_question_type() -> None:
+    with (
+        patch("cua_decisions_mcp.server.open_url_async", new=AsyncMock()) as mock_open,
+        patch("cua_decisions_mcp.server.run_cua_script_async", new=AsyncMock()) as mock_script,
+    ):
+        res = asyncio.run(
+            run_and_decide(
+                open_url="https://github.com/settings/developers",
+                open_app="Google Chrome",
+                script="return await ui.frontWindow('Google Chrome');",
+                questions={
+                    "page_summary": {
+                        "type": "text",
+                        "instructions": "Summarize what is on the page.",
+                    }
+                },
+            )
+        )
+
+    assert res.script_ok is False
+    assert res.passed is False
+    assert res.escalate_to_vision is False
+    assert "Invalid questions schema" in (res.escalation_reason or "")
+    assert "ui.pageOutline" in (res.escalation_reason or "")
+    mock_open.assert_not_called()
+    mock_script.assert_not_called()
+
+
 def test_js_prelude_injection_and_line_adjustment() -> None:
     combined, offset = inject_js_prelude("return await ui.frontWindow('Finder');", enabled=True)
     assert offset == JS_PRELUDE_LINES
     assert "const ui = {" in combined
+    assert "pageOutline" in JS_PRELUDE
+    assert "ghostTitles" in JS_PRELUDE
     assert combined.endswith("return await ui.frontWindow('Finder');")
 
     adjusted = adjust_script_error_line(f"(line {offset + 3}, click) stale token", offset)
@@ -234,7 +281,6 @@ def test_compact_model_serialization_strips_nulls_and_noise() -> None:
     assert "image_path" not in dumped
     assert "model" not in dumped
     assert "escalation_reason" not in dumped
-    # Full Python attributes remain intact
     assert res_pass.image_path == "/tmp/should_be_hidden_on_pass.jpg"
     assert res_pass.input_tokens == 650
 
@@ -279,7 +325,7 @@ def test_load_and_encode_image_jpeg_passthrough_skips_reencode(tmp_path: Path) -
     assert encoded == raw_bytes
 
 
-# --- Window Ranking (fixed z_index: larger z_index = nearer front) ---
+# --- Window Ranking (ghost windows & z_index) ---
 
 
 def test_resolve_target_window_prefers_higher_z_index_and_excludes_accessory() -> None:
@@ -331,40 +377,103 @@ def test_resolve_target_window_prefers_higher_z_index_and_excludes_accessory() -
     with patch("cua_decisions_mcp.decision_engine.subprocess.run", return_value=fake_proc):
         pid, wid = resolve_target_window(app_name="textedit")
 
-    # Higher z_index (8) is nearer the front than z_index (2); Save Panel Accessory View excluded!
     assert (pid, wid) == (100, 20)
 
 
-def test_select_best_window_prefers_layer0_and_titled_window() -> None:
+def test_select_best_window_deprioritizes_chrome_ghost_window_titled_window() -> None:
     windows = [
         {
             "app_name": "Google Chrome",
             "pid": 1239,
-            "window_id": 306,
-            "title": "",
+            "window_id": 5883,
+            "title": "Window",
             "layer": 0,
-            "bounds": {"width": 1523.0, "height": 218.0},
+            "bounds": {"width": 1200.0, "height": 900.0},
             "is_on_screen": True,
             "on_current_space": True,
-            "z_index": 10,
+            "z_index": 2,
         },
         {
             "app_name": "Google Chrome",
             "pid": 1239,
             "window_id": 276,
-            "title": "Aftonbladet",
+            "title": "New OAuth Application",
             "layer": 0,
-            "bounds": {"width": 2015.0, "height": 1169.0},
+            "bounds": {"width": 1440.0, "height": 900.0},
             "is_on_screen": True,
             "on_current_space": True,
-            "z_index": 5,
+            "z_index": 1,
+        },
+        {
+            "app_name": "Google Chrome",
+            "pid": 1239,
+            "window_id": 285,
+            "title": "Sign In - Apple",
+            "layer": 0,
+            "bounds": {"width": 1440.0, "height": 900.0},
+            "is_on_screen": True,
+            "on_current_space": True,
+            "z_index": 0,
         },
     ]
-    pid, wid, title = select_best_window(windows, app_name="Google Chrome")
-    assert (pid, wid, title) == (1239, 276, "Aftonbladet")
+    ranked = rank_candidate_windows(windows, app_name="Google Chrome")
+    assert ranked[0] == (1239, 276, "New OAuth Application")
+    assert ranked[1] == (1239, 285, "Sign In - Apple")
+    assert ranked[2] == (1239, 5883, "Window")
+
+    assert select_best_window(windows, app_name="Google Chrome") == (1239, 276, "New OAuth Application")
 
 
-# --- DecisionEngine & Async MCP Tools ---
+def test_capture_and_decide_falls_back_from_ghost_window_to_real_window(tmp_path: Path) -> None:
+    out_file = tmp_path / "cap.jpg"
+    Image.new("RGB", (1024, 768), color=(255, 255, 255)).save(out_file, format="JPEG")
+
+    mock_client = _make_async_mock_client(
+        return_value=_mock_decision_response(
+            {"ok": SimpleNamespace(type="noul", noul=0.96, confidence=0.96)}, tokens=300
+        )
+    )
+    engine = DecisionEngine(config=CuaConfig(gemini_api_key="test-key"), client=mock_client)
+
+    with (
+        patch("cua_decisions_mcp.server._get_engine", return_value=engine),
+        patch(
+            "cua_decisions_mcp.server.capture_window_screenshot_async",
+            new=AsyncMock(
+                side_effect=[
+                    RuntimeError("off_space_or_ax_unresolved: window 5883"),
+                    (out_file, 110),
+                ]
+            ),
+        ) as mock_cap,
+        patch(
+            "cua_decisions_mcp.server.resolve_candidate_windows_async",
+            new=AsyncMock(
+                return_value=[
+                    (1239, 276, "New OAuth Application"),
+                    (1239, 5883, "Window"),
+                ]
+            ),
+        ),
+        patch("cua_decisions_mcp.decision_engine.record_decision_usage"),
+    ):
+        res = asyncio.run(
+            capture_and_decide(
+                pid=1239,
+                window_id=5883,
+                app_name="Google Chrome",
+                questions={"ok": {"question": "Logged in?", "expected": True}},
+                out_file=str(out_file),
+            )
+        )
+
+    assert res.passed is True
+    assert res.window_id == 276
+    assert res.window_title == "New OAuth Application"
+    assert mock_cap.call_count == 2
+
+
+# --- DecisionEngine Timeouts & Async MCP Tools ---
 
 
 def test_decision_engine_evaluate_image_and_text() -> None:
@@ -421,6 +530,40 @@ def test_decision_engine_evaluate_image_and_text() -> None:
     assert call_kwargs["model"] == "gemini-decision-2"
     assert call_kwargs["input"][0]["data"] == base64.b64encode(fake_jpeg).decode("ascii")
     assert call_kwargs["questions"] is questions
+
+
+def test_decision_engine_async_enforces_timeout() -> None:
+    async def _slow_create(**_kwargs):
+        await asyncio.sleep(5.0)
+
+    mock_client = MagicMock()
+    mock_client.aio.decisions.create = _slow_create
+
+    cfg = CuaConfig(gemini_api_key="test-key", decisions_timeout_s=0.05)
+    engine = DecisionEngine(config=cfg, client=mock_client)
+    # Force low timeout via monkeypatching max(1.0, ...) not blocking test -> test with 1.0s?
+    # Better: patch asyncio.wait_for to raise TimeoutError immediately
+    with patch("cua_decisions_mcp.decision_engine.asyncio.wait_for", side_effect=asyncio.TimeoutError):
+        with pytest.raises(RuntimeError, match="Gemini Decisions API timed out"):
+            asyncio.run(
+                engine.evaluate_text_async(
+                    text="hello",
+                    questions={"ok": {"question": "Ok?"}},
+                    log_usage=False,
+                )
+            )
+
+
+def test_cua_client_resets_session_on_timeout() -> None:
+    client = CuaDriverClient(enable_persistent=True)
+    fake_session = MagicMock()
+    fake_session.call_tool = AsyncMock(side_effect=asyncio.TimeoutError)
+    client._session = fake_session
+
+    with pytest.raises(RuntimeError, match="timed out"):
+        asyncio.run(client.call_tool("get_window_state", {"pid": 1}, timeout_s=0.1))
+
+    assert client.is_connected is False
 
 
 def test_decide_on_image_auto_retries_medium_when_uncertain(tmp_path: Path) -> None:

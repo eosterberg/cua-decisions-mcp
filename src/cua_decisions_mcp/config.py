@@ -1,4 +1,4 @@
-"""Minimal configuration for the Gemini Decisions API MCP wrapper."""
+"""Configuration for the Gemini Decisions API MCP gateway."""
 
 from __future__ import annotations
 
@@ -85,6 +85,13 @@ def _resolve_cua_driver_path() -> str:
     return "cua-driver"
 
 
+def default_debug_log_path() -> Path:
+    custom = os.environ.get("CUA_DEBUG_LOG", "").strip()
+    if custom:
+        return Path(custom).expanduser()
+    return Path.home() / ".local" / "share" / "cua-decisions-mcp" / "debug.log"
+
+
 def _env_fingerprint() -> tuple[str, ...]:
     return (
         os.environ.get("GEMINI_API_KEY", ""),
@@ -93,6 +100,9 @@ def _env_fingerprint() -> tuple[str, ...]:
         os.environ.get("CUA_CHOICE_MARGIN", ""),
         os.environ.get("CUA_DESTRUCTIVE_SCORE_LIMIT", ""),
         os.environ.get("CUA_PERSISTENT_MCP", ""),
+        os.environ.get("CUA_DECISIONS_TIMEOUT_S", ""),
+        os.environ.get("CUA_RUN_AND_DECIDE_TIMEOUT_S", ""),
+        os.environ.get("CUA_DEBUG_LOG", ""),
     )
 
 
@@ -118,6 +128,12 @@ class CuaConfig:
     )
     destructive_score_limit: float = field(
         default_factory=lambda: _get_float_env("CUA_DESTRUCTIVE_SCORE_LIMIT", 2.2)
+    )
+    decisions_timeout_s: float = field(
+        default_factory=lambda: _get_float_env("CUA_DECISIONS_TIMEOUT_S", 15.0)
+    )
+    run_and_decide_timeout_s: float = field(
+        default_factory=lambda: _get_float_env("CUA_RUN_AND_DECIDE_TIMEOUT_S", 45.0)
     )
 
 

@@ -1,8 +1,9 @@
 """Battle-tested QuickJS helper prelude (`ui.*`) auto-injected into `run_script`.
 
-Eliminates repetitive, bug-prone LLM boilerplate (window filtering, inverted z_index
-sorting, O(N) button re-query loops, missed `el.label` web headings, Finder sidebar
-noise, and TextEdit 0-window / focus races) while keeping LLM output tokens minimal.
+Eliminates repetitive, bug-prone LLM boilerplate (window filtering, Chrome/Electron
+ghost windows titled "Window", inverted z_index sorting, O(N) button re-query loops,
+compact page inspection via `ui.pageOutline`, and modal dismissal) while keeping
+LLM output tokens minimal.
 """
 
 from __future__ import annotations
@@ -20,13 +21,15 @@ JS_PRELUDE = r"""const ui = {
     const res = await cua.call("list_windows", payload);
     const all = (res && res.windows) || [];
     const needle = typeof appOrPid === "string" ? appOrPid.trim().toLowerCase() : null;
-    const excl = new Set(["Save Panel Accessory View"].concat(o.excludeTitles || []));
+    const excl = new Set(["save panel accessory view"].concat((o.excludeTitles || []).map(s => String(s).toLowerCase())));
+    const ghostTitles = new Set(["window", "item-0", "statusindicator"]);
     const filtered = all.filter(w => {
       if (!w) return false;
       const b = w.bounds || {};
       if (!(b.width > 0 && b.height > 0)) return false;
       if (!o.includeOffscreen && !w.is_on_screen) return false;
-      if (excl.has(w.title || "")) return false;
+      const tLow = String(w.title || "").trim().toLowerCase();
+      if (excl.has(tLow)) return false;
       if (typeof appOrPid === "number" && w.pid !== appOrPid) return false;
       if (needle) {
         const an = String(w.app_name || "").trim().toLowerCase();
@@ -34,18 +37,89 @@ JS_PRELUDE = r"""const ui = {
       }
       return true;
     });
+    const rank = (w) => {
+      const onSpace = w.on_current_space === false ? 1 : 0;
+      const layer = (w.layer || 0) === 0 ? 0 : 1;
+      const t = String(w.title || "").trim().toLowerCase();
+      const titleRank = !t ? 2 : (ghostTitles.has(t) ? 1 : 0);
+      const b = w.bounds || {};
+      const areaRank = (b.width >= 120 && b.height >= 80) ? 0 : 1;
+      const z = typeof w.z_index === "number" ? -w.z_index : 999999;
+      return [onSpace, layer, titleRank, areaRank, z];
+    };
     filtered.sort((a, b) => {
-      const la = (a.layer || 0) === 0 ? 0 : 1, lb = (b.layer || 0) === 0 ? 0 : 1;
-      if (la !== lb) return la - lb;
-      const za = typeof a.z_index === "number" ? -a.z_index : 999999;
-      const zb = typeof b.z_index === "number" ? -b.z_index : 999999;
-      return za - zb;
+      const ra = rank(a), rb = rank(b);
+      for (let i = 0; i < ra.length; i++) {
+        if (ra[i] !== rb[i]) return ra[i] - rb[i];
+      }
+      return 0;
     });
     return filtered;
   },
   async frontWindow(appOrPid, opts) {
     const ws = await this.windows(appOrPid, opts);
     return ws[0] || null;
+  },
+  async pageOutline(app, opts) {
+    const o = opts || {};
+    const maxH = o.maxHeadings || 8, maxI = o.maxInputs || 12, maxB = o.maxButtons || 15, maxL = o.maxLinks || 12;
+    const trunc = (s, n) => {
+      const t = String(s || "").replace(/\s+/g, " ").trim();
+      return t.length > n ? (t.slice(0, n) + "...") : t;
+    };
+    const headings = [], seenH = new Set();
+    try {
+      for (const h of (await app.query({ role: "heading" })) || []) {
+        const t = trunc(this.text(h), 100);
+        if (t && !seenH.has(t)) {
+          seenH.add(t); headings.push(t);
+          if (headings.length >= maxH) break;
+        }
+      }
+    } catch (_) {}
+    const inputs = [], seenI = new Set();
+    for (const role of ["textfield", "textarea", "checkbox"]) {
+      try {
+        for (const el of (await app.query({ role })) || []) {
+          const lbl = trunc(el.label || el.title || el.description || el.placeholder || role, 60);
+          const val = trunc(el.value || "", 60);
+          const key = role + ":" + lbl + ":" + val;
+          if (seenI.has(key)) continue;
+          seenI.add(key);
+          const item = { role: el.role || role, label: lbl };
+          if (val && val !== lbl) item.value = val;
+          if (el.element_token) item.token = el.element_token;
+          inputs.push(item);
+          if (inputs.length >= maxI) break;
+        }
+      } catch (_) {}
+      if (inputs.length >= maxI) break;
+    }
+    const buttons = [], seenB = new Set();
+    try {
+      for (const b of (await app.query({ role: "button" })) || []) {
+        const lbl = trunc(this.text(b), 60);
+        if (lbl && !seenB.has(lbl)) {
+          seenB.add(lbl); buttons.push(lbl);
+          if (buttons.length >= maxB) break;
+        }
+      }
+    } catch (_) {}
+    const result = { headings, inputs, buttons };
+    if (o.includeLinks) {
+      const links = [], seenL = new Set();
+      try {
+        for (const l of (await app.query({ role: "link" })) || []) {
+          const lbl = trunc(this.text(l), 60);
+          if (lbl && !seenL.has(lbl)) {
+            seenL.add(lbl); links.push(lbl);
+            if (links.length >= maxL) break;
+          }
+        }
+      } catch (_) {}
+      result.links = links;
+    }
+    return result;
   },
   async open(bundleOrApp, urlOrPath, waitMs) {
     const args = bundleOrApp.includes(".") ? { bundle_id: bundleOrApp } : { app: bundleOrApp };

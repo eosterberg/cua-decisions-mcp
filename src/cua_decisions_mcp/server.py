@@ -1,14 +1,14 @@
 """Async FastMCP stdio gateway pairing a persistent `cua-driver` MCP client with
 the Gemini Decisions API (`gemini-decision-2`).
 
-Key optimizations:
-- Persistent `cua-driver mcp` stdio session (no 124ms CLI subprocess spawn per call)
-- Native async `google-genai` (`client.aio.decisions.create`) for parallel execution
-- Auto-injected `ui.*` QuickJS prelude (`ui.open`, `ui.frontWindow`, `ui.text`,
-  `ui.clickSeq`, `ui.dismissDialogs`, `ui.setDocText`, `ui.finderItems`, `ui.webHeadings`)
-- Compact Pydantic JSON responses (~80% smaller tool outputs)
-- Optional inline `guardrail` (`score`), `open_url`, `auto_recover` micro-loop,
-  batched `decide_on_text`, and 1-turn `find_and_act` AX-choice grounding.
+Key capabilities:
+- Task-safe persistent `cua-driver mcp` stdio session (auto-resets on timeout/error)
+- Native async `google-genai` (`client.aio.decisions.create`) with strict timeouts
+- Fail-fast question validation (`noul` / `choice` / `score` only; maps `bool` -> `noul`)
+- Ghost-window-resistant ranking + capture fallback across candidate windows
+- Auto-injected `ui.*` QuickJS prelude (`ui.open`, `ui.frontWindow`, `ui.pageOutline`,
+  `ui.text`, `ui.clickSeq`, `ui.dismissDialogs`, `ui.setDocText`, `ui.finderItems`, `ui.webHeadings`)
+- Compact Pydantic JSON responses + lightweight phase tracing (`debug.log`).
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import json
 import logging
 import sys
 import time
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any, Literal
@@ -38,8 +39,11 @@ from .decision_engine import (
     evaluate_choice,
     load_and_encode_image_with_size,
     open_url_async,
+    resolve_candidate_windows_async,
     resolve_target_window_info_async,
     run_cua_script_async,
+    trace_phase,
+    validate_decision_questions,
 )
 from .models import (
     BatchDecisionResult,
@@ -53,12 +57,13 @@ from .usage_stats import default_usage_log_path, estimate_llm_tokens_saved
 logger = logging.getLogger("cua_decisions_mcp.server")
 
 SERVER_INSTRUCTIONS = (
-    "Fast macOS CUA + Gemini Decisions gateway. Prefer `run_and_decide` for 1-turn "
-    "execute+verify (auto-injects `ui.*` JS helpers: ui.open, ui.frontWindow, ui.text, "
-    "ui.clickSeq, ui.dismissDialogs, ui.setDocText, ui.finderItems, ui.webHeadings; "
-    "supports optional `open_url`, `guardrail=True`, `auto_recover=True`, and `questions=None`). "
-    "Use `find_and_act` for 1-turn AX-choice grounding, `capture_and_decide` for visual checks, "
-    "and `decide_on_text(texts=[...])` for batched text/risk scoring."
+    "Fast macOS CUA + Gemini Decisions gateway. Use `run_and_decide` for 1-turn execute+verify "
+    "(auto-injects `ui.*` helpers: ui.open, ui.frontWindow, ui.pageOutline, ui.text, "
+    "ui.clickSeq, ui.dismissDialogs, ui.setDocText, ui.finderItems, ui.webHeadings). "
+    "IMPORTANT: `questions` ONLY supports 'noul' (yes/no), 'choice' (criteria dict), or 'score' "
+    "(criteria list) — NEVER free-text ('text'). To inspect/explore an unknown page, pass "
+    "`questions=None` and return `await ui.pageOutline(app)` from `script`. "
+    "Use `find_and_act` for 1-turn AX-choice grounding and `decide_on_text(texts=[...])` for batched risk scoring."
 )
 
 _ENGINE: DecisionEngine | None = None
@@ -236,6 +241,74 @@ async def _evaluate_image_file_with_retry_async(
     return passed, reason, final_res.answers, resolution_used, total_latency, total_tokens, est_saved
 
 
+async def _capture_with_ghost_fallback_async(
+    *,
+    cua_client: CuaDriverClient,
+    pid: int,
+    window_id: int,
+    app_name: str | None,
+    window_title: str | None,
+    out_file: str,
+    resolution: Literal["low", "medium", "high"],
+    trace_id: str | None = None,
+) -> tuple[Any, int, int, int, str | None]:
+    """Capture `(pid, window_id)` with 1-step fallback to the next ranked candidate window
+    if macOS returns an unresolvable/ghost AX window error.
+    """
+    try:
+        path, cap_ms = await capture_window_screenshot_async(
+            client=cua_client,
+            pid=pid,
+            window_id=window_id,
+            out_file=out_file,
+            resolution=resolution,
+        )
+        return path, cap_ms, pid, window_id, window_title
+    except Exception as first_exc:
+        if trace_id:
+            trace_phase(
+                trace_id,
+                "capture_primary_failed",
+                pid=pid,
+                wid=window_id,
+                err=str(first_exc)[:160],
+            )
+        try:
+            candidates = await resolve_candidate_windows_async(
+                client=cua_client,
+                pid=pid,
+                app_name=app_name,
+            )
+        except Exception:
+            raise first_exc from None
+
+        for cand_pid, cand_wid, cand_title in candidates:
+            if cand_pid == pid and cand_wid == window_id:
+                continue
+            try:
+                path, cap_ms = await capture_window_screenshot_async(
+                    client=cua_client,
+                    pid=cand_pid,
+                    window_id=cand_wid,
+                    out_file=out_file,
+                    resolution=resolution,
+                )
+                if trace_id:
+                    trace_phase(
+                        trace_id,
+                        "capture_fallback_ok",
+                        pid=cand_pid,
+                        wid=cand_wid,
+                        title=cand_title,
+                        ms=cap_ms,
+                    )
+                return path, cap_ms, cand_pid, cand_wid, cand_title
+            except Exception:
+                continue
+
+        raise first_exc from None
+
+
 async def _capture_and_evaluate_async(
     *,
     pid: int | None,
@@ -252,9 +325,21 @@ async def _capture_and_evaluate_async(
     source_tool: str,
     before_image_path: str | None = None,
     prior_capture_ms: int = 0,
+    trace_id: str | None = None,
 ) -> DecisionResult:
     """Resolve target window, capture once over persistent cua-driver, and evaluate asynchronously."""
     cfg = load_config()
+    try:
+        validate_decision_questions(questions)
+    except ValueError as exc:
+        return DecisionResult(
+            passed=False,
+            escalate_to_vision=False,
+            escalation_reason=f"Invalid questions schema: {exc}",
+            model=cfg.decision_model,
+            resolution_used=resolution,
+        )
+
     engine = _get_engine(cfg)
     cua_client = _get_cua_client(cfg)
     captured_path_str: str | None = None
@@ -275,15 +360,33 @@ async def _capture_and_evaluate_async(
         capture_res: Literal["low", "medium", "high"] = (
             "medium" if (resolution == "low" and auto_retry_medium) else resolution
         )
-        captured_path, cap_ms = await capture_window_screenshot_async(
-            client=cua_client,
+        (
+            captured_path,
+            cap_ms,
+            resolved_pid,
+            resolved_wid,
+            resolved_title,
+        ) = await _capture_with_ghost_fallback_async(
+            cua_client=cua_client,
             pid=resolved_pid,
             window_id=resolved_wid,
+            app_name=app_name,
+            window_title=resolved_title,
             out_file=out_file,
             resolution=capture_res,
+            trace_id=trace_id,
         )
         captured_path_str = str(captured_path)
         total_capture_ms = prior_capture_ms + cap_ms
+        if trace_id:
+            trace_phase(
+                trace_id,
+                "capture_done",
+                pid=resolved_pid,
+                wid=resolved_wid,
+                title=resolved_title,
+                ms=cap_ms,
+            )
 
         (
             passed,
@@ -306,8 +409,19 @@ async def _capture_and_evaluate_async(
             source_tool=source_tool,
             before_image_path=before_image_path,
         )
+        if trace_id:
+            trace_phase(
+                trace_id,
+                "decisions_done",
+                passed=passed,
+                res=resolution_used,
+                ms=total_latency,
+                tok=total_tokens,
+            )
     except Exception as exc:
         logger.exception("%s failed", source_tool)
+        if trace_id:
+            trace_phase(trace_id, "capture_or_decision_error", err=str(exc)[:200])
         return DecisionResult(
             passed=False,
             escalate_to_vision=True,
@@ -357,49 +471,36 @@ async def health_check() -> HealthCheckResult:
     )
 
 
-@mcp.tool()
-async def run_and_decide(
+async def _run_and_decide_impl(
+    *,
+    trace_id: str,
+    t0: float,
+    cfg: CuaConfig,
     script: str,
-    questions: dict[str, dict[str, Any]] | None = None,
-    app_name: str | None = None,
-    pid: int | None = None,
-    window_id: int | None = None,
-    open_url: str | None = None,
-    open_app: str | None = None,
-    open_wait_ms: int = 350,
-    text_context: str | None = None,
-    expected_noul: dict[str, bool] | None = None,
-    resolution: Literal["low", "medium", "high"] = "low",
-    confidence_threshold: float = 0.85,
-    auto_retry_medium: bool = True,
-    post_script_delay_ms: int = 50,
-    max_calls: int = 100,
-    timeout_ms: int = 30000,
-    session: str | None = None,
-    out_file: str = "/tmp/cua_decisions_capture.jpg",
-    capture_before: bool = False,
-    before_out_file: str = "/tmp/cua_decisions_before.jpg",
-    guardrail: bool = False,
-    guardrail_description: str | None = None,
-    auto_recover: bool = False,
-    inject_prelude: bool = True,
+    questions: dict[str, dict[str, Any]] | None,
+    app_name: str | None,
+    pid: int | None,
+    window_id: int | None,
+    open_url: str | None,
+    open_app: str | None,
+    open_wait_ms: int,
+    text_context: str | None,
+    expected_noul: dict[str, bool] | None,
+    resolution: Literal["low", "medium", "high"],
+    confidence_threshold: float,
+    auto_retry_medium: bool,
+    post_script_delay_ms: int,
+    max_calls: int,
+    timeout_ms: int,
+    session: str | None,
+    out_file: str,
+    capture_before: bool,
+    before_out_file: str,
+    guardrail: bool,
+    guardrail_description: str | None,
+    auto_recover: bool,
+    inject_prelude: bool,
 ) -> RunAndDecideResult:
-    """Execute a `cua-driver` JS `script` (+ optional `open_url`, inline `guardrail`,
-    `auto_recover`, and `gemini-decision-2` visual verification) in ONE MCP call.
-
-    Auto-injected `ui.*` helpers available inside `script`:
-    - `ui.open(bundleOrApp, urlOrPath?)`, `ui.frontWindow(appOrPid)`, `ui.windows(appOrPid)`
-    - `ui.text(el)` (checks label/title/value/description)
-    - `ui.clickSeq(app, seq)` (caches buttons; fast multi-click e.g. Calculator)
-    - `ui.dismissDialogs(app, regex?)`, `ui.setDocText(appOrBundle, text, {fresh?})`
-    - `ui.webHeadings(app, {max, minLen, dismissCookie})`, `ui.finderItems(app, {max})`
-
-    Omit `questions` (None) for AX-only / non-visual runs. Set `guardrail=True` for
-    zero-turn inline safety scoring before execution, `auto_recover=True` for 1-step
-    Decisions-guided modal dismissal on failure, and `capture_before=True` for visual diff.
-    """
-    t0 = time.perf_counter()
-    cfg = load_config()
     engine = _get_engine(cfg)
     cua_client = _get_cua_client(cfg)
     before_image_path: str | None = None
@@ -416,6 +517,7 @@ async def run_and_decide(
         try:
             g_res = await engine.evaluate_guardrail_async(action_desc)
             guardrail_score = g_res.score
+            trace_phase(trace_id, "guardrail_done", safe=g_res.safe, score=g_res.score, ms=g_res.latency_ms)
             if not g_res.safe:
                 return RunAndDecideResult(
                     script_ok=False,
@@ -432,6 +534,7 @@ async def run_and_decide(
                 )
         except Exception as exc:
             logger.exception("run_and_decide guardrail check error")
+            trace_phase(trace_id, "guardrail_error", err=str(exc)[:160])
             return RunAndDecideResult(
                 script_ok=False,
                 passed=False,
@@ -444,12 +547,14 @@ async def run_and_decide(
     # 2. Optional pre-step URL/path launch (eliminates separate shell `open` LLM turn)
     if open_url and open_url.strip():
         try:
-            await open_url_async(
+            open_ms = await open_url_async(
                 open_url.strip(),
                 app=open_app or app_name,
                 wait_ms=open_wait_ms,
             )
+            trace_phase(trace_id, "open_url_done", url=open_url.strip()[:80], ms=open_ms)
         except Exception as exc:
+            trace_phase(trace_id, "open_url_error", err=str(exc)[:160])
             return RunAndDecideResult(
                 script_ok=False,
                 script_error=str(exc),
@@ -481,6 +586,7 @@ async def run_and_decide(
                     resolution=capture_res,
                 )
                 before_image_path = str(before_path)
+                trace_phase(trace_id, "capture_before_done", pid=pre_pid, wid=pre_wid, ms=prior_capture_ms)
             except Exception as exc:
                 logger.warning(
                     "capture_before skipped (continuing with after-only verification): %s",
@@ -499,8 +605,16 @@ async def run_and_decide(
             session=session,
             inject_prelude=inject_prelude,
         )
+        trace_phase(
+            trace_id,
+            "script_done",
+            ok=script_res.ok,
+            ms=script_res.elapsed_ms,
+            calls=script_res.driver_calls,
+        )
     except Exception as exc:
         logger.exception("run_and_decide script execution error")
+        trace_phase(trace_id, "script_exception", err=str(exc)[:180])
         return RunAndDecideResult(
             script_ok=False,
             script_error=str(exc),
@@ -532,7 +646,7 @@ async def run_and_decide(
     # Extract target window info from script return value if not explicitly passed
     target_pid = pid
     target_wid = window_id
-    target_app = app_name
+    target_app = app_name or open_app
     target_title: str | None = None
     if isinstance(script_res.value, dict):
         if target_pid is None and isinstance(script_res.value.get("pid"), int):
@@ -588,6 +702,7 @@ async def run_and_decide(
         source_tool="run_and_decide",
         before_image_path=before_image_path,
         prior_capture_ms=prior_capture_ms,
+        trace_id=trace_id,
     )
 
     # 7. Optional 1-step Decisions-guided self-healing micro-loop
@@ -612,6 +727,7 @@ async def run_and_decide(
             )
             if acted and chosen_label:
                 recovery_action = f"clicked '{chosen_label}'"
+                trace_phase(trace_id, "auto_recover_acted", action=recovery_action)
                 recheck = await _capture_and_evaluate_async(
                     pid=decision.pid,
                     window_id=decision.window_id,
@@ -627,6 +743,7 @@ async def run_and_decide(
                     source_tool="run_and_decide:recheck",
                     before_image_path=before_image_path,
                     prior_capture_ms=decision.capture_latency_ms,
+                    trace_id=trace_id,
                 )
                 decision = recheck
                 recovered = recheck.passed
@@ -645,6 +762,130 @@ async def run_and_decide(
         recovery_action=recovery_action,
         total_elapsed_ms=int((time.perf_counter() - t0) * 1000),
     )
+
+
+@mcp.tool()
+async def run_and_decide(
+    script: str,
+    questions: dict[str, dict[str, Any]] | None = None,
+    app_name: str | None = None,
+    pid: int | None = None,
+    window_id: int | None = None,
+    open_url: str | None = None,
+    open_app: str | None = None,
+    open_wait_ms: int = 350,
+    text_context: str | None = None,
+    expected_noul: dict[str, bool] | None = None,
+    resolution: Literal["low", "medium", "high"] = "low",
+    confidence_threshold: float = 0.85,
+    auto_retry_medium: bool = True,
+    post_script_delay_ms: int = 50,
+    max_calls: int = 100,
+    timeout_ms: int = 30000,
+    session: str | None = None,
+    out_file: str = "/tmp/cua_decisions_capture.jpg",
+    capture_before: bool = False,
+    before_out_file: str = "/tmp/cua_decisions_before.jpg",
+    guardrail: bool = False,
+    guardrail_description: str | None = None,
+    auto_recover: bool = False,
+    inject_prelude: bool = True,
+) -> RunAndDecideResult:
+    """Execute a `cua-driver` JS `script` (+ optional `open_url`, inline `guardrail`,
+    `auto_recover`, and `gemini-decision-2` visual verification) in ONE MCP call.
+
+    Auto-injected `ui.*` helpers inside `script`:
+    - `ui.frontWindow(appOrPid)`, `ui.windows(appOrPid)` (filters ghost "Window" overlays)
+    - `ui.pageOutline(app)` (compact headings/inputs/buttons summary for unknown pages)
+    - `ui.open(bundleOrApp, urlOrPath?)`, `ui.text(el)`, `ui.dismissDialogs(app, regex?)`
+    - `ui.clickSeq(app, seq)`, `ui.setDocText(appOrBundle, text)`, `ui.webHeadings(app)`, `ui.finderItems(app)`
+
+    `questions` schema (ONLY closed-form types — NO free-text `'text'`):
+    - Noul (yes/no): `{"ok": {"question": "Is X visible?", "expected": true}}` (or `type: "noul"`)
+    - Choice: `{"pick": {"type": "choice", "instructions": "...", "criteria": {"a": "...", "z_other": "None"}}}`
+    - Score: `{"risk": {"type": "score", "instructions": "...", "criteria": ["1: Safe", ..., "5: Destructive"]}}`
+    - Omit `questions` (`None`) for AX-only extraction/exploration (e.g. `ui.pageOutline(app)`).
+    """
+    t0 = time.perf_counter()
+    cfg = load_config()
+    trace_id = f"rad-{uuid.uuid4().hex[:8]}"
+
+    # Fail fast on invalid question schemas BEFORE running open_url or script side effects
+    if questions is not None:
+        try:
+            questions = validate_decision_questions(questions)
+        except ValueError as exc:
+            trace_phase(trace_id, "invalid_questions", err=str(exc)[:180])
+            return RunAndDecideResult(
+                script_ok=False,
+                passed=False,
+                escalate_to_vision=False,
+                escalation_reason=f"Invalid questions schema: {exc}",
+                model=cfg.decision_model,
+                resolution_used="none",
+                total_elapsed_ms=int((time.perf_counter() - t0) * 1000),
+            )
+
+    trace_phase(
+        trace_id,
+        "start",
+        open_url=(open_url[:80] if open_url else None),
+        app=(app_name or open_app),
+        has_q=bool(questions),
+    )
+    total_timeout_s = max(float(cfg.run_and_decide_timeout_s), (timeout_ms / 1000.0) + 20.0)
+
+    try:
+        res = await asyncio.wait_for(
+            _run_and_decide_impl(
+                trace_id=trace_id,
+                t0=t0,
+                cfg=cfg,
+                script=script,
+                questions=questions,
+                app_name=app_name,
+                pid=pid,
+                window_id=window_id,
+                open_url=open_url,
+                open_app=open_app,
+                open_wait_ms=open_wait_ms,
+                text_context=text_context,
+                expected_noul=expected_noul,
+                resolution=resolution,
+                confidence_threshold=confidence_threshold,
+                auto_retry_medium=auto_retry_medium,
+                post_script_delay_ms=post_script_delay_ms,
+                max_calls=max_calls,
+                timeout_ms=timeout_ms,
+                session=session,
+                out_file=out_file,
+                capture_before=capture_before,
+                before_out_file=before_out_file,
+                guardrail=guardrail,
+                guardrail_description=guardrail_description,
+                auto_recover=auto_recover,
+                inject_prelude=inject_prelude,
+            ),
+            timeout=total_timeout_s,
+        )
+        trace_phase(trace_id, "done", ok=res.script_ok, passed=res.passed, ms=res.total_elapsed_ms)
+        return res
+    except asyncio.TimeoutError:
+        elapsed = int((time.perf_counter() - t0) * 1000)
+        trace_phase(trace_id, "total_timeout", timeout_s=total_timeout_s, ms=elapsed)
+        return RunAndDecideResult(
+            script_ok=False,
+            script_error=f"run_and_decide exceeded total timeout of {total_timeout_s:.1f}s.",
+            passed=False,
+            escalate_to_vision=True,
+            escalation_reason=(
+                f"run_and_decide timed out after {total_timeout_s:.1f}s "
+                "(check ~/.local/share/cua-decisions-mcp/debug.log for the stalled phase)."
+            ),
+            model=cfg.decision_model,
+            resolution_used="none",
+            total_elapsed_ms=elapsed,
+        )
 
 
 @mcp.tool()
@@ -670,6 +911,18 @@ async def find_and_act(
     """
     t0 = time.perf_counter()
     cfg = load_config()
+    if verify_questions is not None:
+        try:
+            verify_questions = validate_decision_questions(verify_questions)
+        except ValueError as exc:
+            return FindAndActResult(
+                acted=False,
+                passed=False,
+                escalate_to_vision=False,
+                reason=f"Invalid verify_questions schema: {exc}",
+                total_elapsed_ms=int((time.perf_counter() - t0) * 1000),
+            )
+
     engine = _get_engine(cfg)
     cua_client = _get_cua_client(cfg)
 
@@ -862,7 +1115,9 @@ async def capture_and_decide(
 ) -> DecisionResult:
     """Capture a window screenshot via persistent `cua-driver` (`display_only=True`) and
     evaluate `noul`/`choice`/`score` questions with `gemini-decision-2` in ONE call.
+    (Free-text `'text'` questions are not supported.)
     """
+    trace_id = f"cad-{uuid.uuid4().hex[:8]}"
     return await _capture_and_evaluate_async(
         pid=pid,
         window_id=window_id,
@@ -875,6 +1130,7 @@ async def capture_and_decide(
         auto_retry_medium=auto_retry_medium,
         out_file=out_file,
         source_tool="capture_and_decide",
+        trace_id=trace_id,
     )
 
 
@@ -890,9 +1146,22 @@ async def decide_on_image(
     before_image_path: str | None = None,
 ) -> DecisionResult:
     """Evaluate an existing screenshot on disk (plus optional `before_image_path` for visual diff)
-    with `gemini-decision-2` without sending pixels into the main LLM context.
+    with `gemini-decision-2` (`noul`/`choice`/`score` only) without sending pixels into the main LLM.
     """
     cfg = load_config()
+    try:
+        questions = validate_decision_questions(questions)
+    except ValueError as exc:
+        return DecisionResult(
+            passed=False,
+            escalate_to_vision=False,
+            escalation_reason=f"Invalid questions schema: {exc}",
+            model=cfg.decision_model,
+            resolution_used=resolution,
+            image_path=image_path,
+            before_image_path=before_image_path,
+        )
+
     engine = _get_engine(cfg)
 
     try:
@@ -1017,6 +1286,17 @@ async def decide_on_text(
     in a single MCP call (ideal for batched safety guardrails or multi-item classification).
     """
     cfg = load_config()
+    try:
+        questions = validate_decision_questions(questions)
+    except ValueError as exc:
+        return DecisionResult(
+            passed=False,
+            escalate_to_vision=False,
+            escalation_reason=f"Invalid questions schema: {exc}",
+            model=cfg.decision_model,
+            resolution_used="text",
+        )
+
     engine = _get_engine(cfg)
 
     if texts is not None:

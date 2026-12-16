@@ -1,8 +1,13 @@
 """Persistent async client for `cua-driver` via MCP stdio (with CLI fallback).
 
 Keeping a single `cua-driver mcp` child process alive eliminates ~120ms of
-process-spawn + daemon-handshake overhead per tool call (cutting `list_windows`
-from ~124ms to ~45ms and `run_script` dispatch overhead to ~2ms).
+process-spawn + daemon-handshake overhead per tool call.
+
+The stdio transport and `ClientSession` are owned by a single dedicated asyncio
+task (`_session_loop`) so AnyIO cancel scopes are always entered and exited in
+the exact same task, preventing cross-task `aclose()` deadlocks on reconnect or
+shutdown. Timed-out calls immediately reset the session so wedged pipes cannot
+poison subsequent tool invocations.
 """
 
 from __future__ import annotations
@@ -12,7 +17,6 @@ import json
 import logging
 import os
 import time
-from contextlib import AsyncExitStack
 from typing import Any
 
 logger = logging.getLogger("cua_decisions_mcp.cua_client")
@@ -49,7 +53,7 @@ def _extract_mcp_result(result: Any) -> tuple[bool, dict[str, Any] | None, str]:
 
 
 class CuaDriverClient:
-    """Persistent async connection to `cua-driver mcp` with automatic reconnect & CLI fallback."""
+    """Persistent async connection to `cua-driver mcp` with task-safe reconnect & CLI fallback."""
 
     def __init__(
         self,
@@ -62,82 +66,105 @@ class CuaDriverClient:
             self._enable_persistent = raw not in ("0", "false", "no", "off")
         else:
             self._enable_persistent = enable_persistent
-        self._stack: AsyncExitStack | None = None
         self._session: Any | None = None
+        self._owner_task: asyncio.Task[None] | None = None
+        self._stop_event: asyncio.Event | None = None
         self._lock = asyncio.Lock()
 
     @property
     def is_connected(self) -> bool:
         return self._session is not None
 
+    async def _session_loop(
+        self,
+        stop_event: asyncio.Event,
+        ready_event: asyncio.Event,
+    ) -> None:
+        """Own `stdio_client` + `ClientSession` in one task for AnyIO cancel-scope safety."""
+        try:
+            from mcp import ClientSession
+            from mcp.client.stdio import StdioServerParameters, stdio_client
+        except Exception as exc:
+            logger.warning("mcp.client.stdio unavailable, using CLI fallback: %s", exc)
+            ready_event.set()
+            return
+
+        params = StdioServerParameters(
+            command=self.cua_driver_path,
+            args=["mcp"],
+        )
+        try:
+            async with stdio_client(params) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await asyncio.wait_for(session.initialize(), timeout=10.0)
+                    self._session = session
+                    logger.info(
+                        "Connected persistent cua-driver MCP client (%s)",
+                        self.cua_driver_path,
+                    )
+                    ready_event.set()
+                    await stop_event.wait()
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.warning(
+                "Persistent cua-driver MCP session ended (falling back to CLI): %s",
+                exc,
+            )
+        finally:
+            self._session = None
+            ready_event.set()
+
+    async def _reset_session_locked(self) -> None:
+        """Signal the owner task to tear down cleanly inside its own AnyIO task."""
+        task = self._owner_task
+        stop_event = self._stop_event
+        self._session = None
+        self._owner_task = None
+        self._stop_event = None
+        if stop_event is not None:
+            stop_event.set()
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(task, timeout=2.5)
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                pass
+
     async def start(self) -> bool:
         """Start (or verify) the persistent `cua-driver mcp` stdio session."""
         if not self._enable_persistent:
             return False
         async with self._lock:
-            if self._session is not None:
+            if self._session is not None and self._owner_task is not None and not self._owner_task.done():
                 return True
+            if self._owner_task is not None:
+                await self._reset_session_locked()
+
+            stop_event = asyncio.Event()
+            ready_event = asyncio.Event()
+            task = asyncio.create_task(
+                self._session_loop(stop_event, ready_event),
+                name="cua-driver-mcp-owner",
+            )
+            self._stop_event = stop_event
+            self._owner_task = task
+
             try:
-                from mcp import ClientSession
-                from mcp.client.stdio import StdioServerParameters, stdio_client
-            except Exception as exc:
-                logger.warning("mcp.client.stdio unavailable, using CLI fallback: %s", exc)
+                await asyncio.wait_for(ready_event.wait(), timeout=12.0)
+            except asyncio.TimeoutError:
+                logger.warning("Timed out starting persistent cua-driver MCP client; falling back to CLI")
+                await self._reset_session_locked()
                 return False
 
-            stack = AsyncExitStack()
-            try:
-                params = StdioServerParameters(
-                    command=self.cua_driver_path,
-                    args=["mcp"],
-                )
-                read_stream, write_stream = await stack.enter_async_context(
-                    stdio_client(params)
-                )
-                session = await stack.enter_async_context(
-                    ClientSession(read_stream, write_stream)
-                )
-                await asyncio.wait_for(session.initialize(), timeout=10.0)
-                self._stack = stack
-                self._session = session
-                logger.info(
-                    "Connected persistent cua-driver MCP client (%s)",
-                    self.cua_driver_path,
-                )
-                return True
-            except Exception as exc:
-                logger.warning(
-                    "Failed to start persistent cua-driver MCP client (falling back to CLI): %s",
-                    exc,
-                )
-                try:
-                    await stack.aclose()
-                except Exception:
-                    pass
-                self._stack = None
-                self._session = None
+            if self._session is None:
+                await self._reset_session_locked()
                 return False
+            return True
 
     async def close(self) -> None:
         """Close the persistent `cua-driver mcp` session if open."""
         async with self._lock:
-            stack = self._stack
-            self._stack = None
-            self._session = None
-            if stack is not None:
-                try:
-                    await stack.aclose()
-                except Exception as exc:
-                    logger.debug("Ignoring error closing cua-driver MCP client: %s", exc)
-
-    async def _reset_session(self) -> None:
-        stack = self._stack
-        self._stack = None
-        self._session = None
-        if stack is not None:
-            try:
-                await stack.aclose()
-            except Exception:
-                pass
+            await self._reset_session_locked()
 
     async def call_tool(
         self,
@@ -153,18 +180,26 @@ class CuaDriverClient:
             if self._session is None:
                 await self.start()
 
-            if self._session is not None:
+            session = self._session
+            if session is not None:
                 for attempt in range(2):
                     start = time.perf_counter()
                     try:
                         res = await asyncio.wait_for(
-                            self._session.call_tool(tool, payload),
+                            session.call_tool(tool, payload),
                             timeout=timeout_s,
                         )
                         elapsed_ms = int((time.perf_counter() - start) * 1000)
                         is_err, parsed, text = _extract_mcp_result(res)
                         return is_err, parsed, text, elapsed_ms
                     except asyncio.TimeoutError as exc:
+                        logger.warning(
+                            "Persistent cua-driver call '%s' timed out after %.1fs; resetting session",
+                            tool,
+                            timeout_s,
+                        )
+                        async with self._lock:
+                            await self._reset_session_locked()
                         raise RuntimeError(
                             f"cua-driver '{tool}' timed out after {timeout_s:.1f}s."
                         ) from exc
@@ -176,10 +211,11 @@ class CuaDriverClient:
                             exc,
                         )
                         async with self._lock:
-                            await self._reset_session()
+                            await self._reset_session_locked()
                         if attempt == 0:
                             reconnected = await self.start()
-                            if not reconnected:
+                            session = self._session
+                            if not reconnected or session is None:
                                 break
                         else:
                             break

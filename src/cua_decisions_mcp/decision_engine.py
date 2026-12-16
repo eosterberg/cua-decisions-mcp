@@ -1,7 +1,8 @@
 """Async + sync wrapper around google-genai v1beta Decisions API (gemini-decision-2)
 with persistent cua-driver MCP helpers, JS prelude injection, image resizing/encoding,
-polarity/margin/risk evaluation, inline safety guardrails, 1-step auto-recovery, and
-AX-choice element grounding.
+strict question validation, ghost-window-resistant ranking, phase tracing, polarity/
+margin/risk evaluation, inline safety guardrails, 1-step auto-recovery, and AX-choice
+element grounding.
 """
 
 from __future__ import annotations
@@ -14,13 +15,14 @@ import logging
 import subprocess
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 from google import genai
 from PIL import Image
 
-from .config import CuaConfig, load_config
+from .config import CuaConfig, default_debug_log_path, load_config
 from .cua_client import CuaDriverClient
 from .js_prelude import adjust_script_error_line, inject_js_prelude
 from .models import DecisionAnswer
@@ -37,7 +39,22 @@ RESOLUTION_MAX_WIDTH: dict[str, int] = {
     "high": 2560,
 }
 
+VALID_QUESTION_TYPES = frozenset({"noul", "choice", "score"})
+QUESTION_TYPE_ALIASES: dict[str, str] = {
+    "bool": "noul",
+    "boolean": "noul",
+    "yes_no": "noul",
+    "yesno": "noul",
+    "binary": "noul",
+    "select": "choice",
+    "enum": "choice",
+    "multiple_choice": "choice",
+    "rating": "score",
+    "scale": "score",
+}
+
 EXCLUDED_ACCESSORY_TITLES = frozenset({"save panel accessory view"})
+GENERIC_GHOST_TITLES = frozenset({"window", "item-0", "statusindicator"})
 
 DEFAULT_GUARDRAIL_QUESTIONS: dict[str, dict[str, Any]] = {
     "risk": {
@@ -52,6 +69,20 @@ DEFAULT_GUARDRAIL_QUESTIONS: dict[str, dict[str, Any]] = {
         ],
     }
 }
+
+
+def trace_phase(trace_id: str, phase: str, **fields: Any) -> None:
+    """Append a compact phase-trace line to debug.log for diagnosing hangs or failures."""
+    try:
+        target = default_debug_log_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        kv = " ".join(f"{k}={v!r}" for k, v in fields.items() if v is not None)
+        line = f"{ts} [{trace_id}] phase={phase}" + (f" {kv}" if kv else "") + "\n"
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+    except OSError:
+        pass
 
 
 @dataclass(frozen=True)
@@ -321,16 +352,16 @@ async def open_url_async(
     return int((time.perf_counter() - t0) * 1000)
 
 
-def select_best_window(
+def rank_candidate_windows(
     windows: list[dict[str, Any]],
     *,
     pid: int | None = None,
     app_name: str | None = None,
-) -> tuple[int, int, str | None]:
-    """Select the frontmost visible window matching `pid` / `app_name`.
+) -> list[tuple[int, int, str | None]]:
+    """Return all visible matching windows ranked best-first.
 
-    Note: `cua-driver` `list_windows.z_index` uses **larger integers for windows nearer
-    the front** (`null` is unknown), so ranking negates `z_index` (`-int(z_raw)`).
+    Deprioritizes off-space windows, tiny utility overlays, empty titles, and
+    Chrome/Electron ghost windows titled `"Window"`. Higher `z_index` is nearer front.
     """
     candidates: list[dict[str, Any]] = []
     target_lower = app_name.strip().lower() if app_name else None
@@ -356,24 +387,49 @@ def select_best_window(
         desc = f"app_name={app_name!r}" if app_name else f"pid={pid}"
         raise RuntimeError(f"No visible window found for {desc}.")
 
-    def _rank(w: dict[str, Any]) -> tuple[int, int, int, int, int, int]:
+    def _rank(w: dict[str, Any]) -> tuple[int, int, int, int, int, int, int]:
         w_app = str(w.get("app_name") or "").strip().lower()
         exact_app = 0 if (target_lower is None or w_app == target_lower) else 1
         on_screen = 0 if w.get("is_on_screen") else 1
-        on_space = 0 if w.get("on_current_space") else 1
+        on_space = 0 if w.get("on_current_space", True) else 1
         layer_val = 0 if w.get("layer", 0) == 0 else 1
-        has_title = 0 if str(w.get("title") or "").strip() else 1
+        t_clean = str(w.get("title") or "").strip().lower()
+        if not t_clean:
+            title_rank = 2
+        elif t_clean in GENERIC_GHOST_TITLES:
+            title_rank = 1
+        else:
+            title_rank = 0
+        bounds = w.get("bounds") or {}
+        area_rank = (
+            0
+            if (float(bounds.get("width", 0) or 0) >= 120 and float(bounds.get("height", 0) or 0) >= 80)
+            else 1
+        )
         z_raw = w.get("z_index")
         # Higher z_index = nearer front -> negate for min()
         z_val = -int(z_raw) if isinstance(z_raw, (int, float)) else 999999
-        return (exact_app, on_screen, on_space, layer_val, has_title, z_val)
+        return (exact_app, on_screen, on_space, layer_val, title_rank, area_rank, z_val)
 
-    best = min(candidates, key=_rank)
-    res_pid = int(best["pid"])
-    res_wid = int(best["window_id"])
-    raw_title = best.get("title")
-    res_title = str(raw_title).strip() if raw_title else None
-    return res_pid, res_wid, (res_title or None)
+    ranked = sorted(candidates, key=_rank)
+    out: list[tuple[int, int, str | None]] = []
+    for w in ranked:
+        res_pid = int(w["pid"])
+        res_wid = int(w["window_id"])
+        raw_title = w.get("title")
+        res_title = str(raw_title).strip() if raw_title else None
+        out.append((res_pid, res_wid, res_title or None))
+    return out
+
+
+def select_best_window(
+    windows: list[dict[str, Any]],
+    *,
+    pid: int | None = None,
+    app_name: str | None = None,
+) -> tuple[int, int, str | None]:
+    """Select the frontmost visible non-ghost window matching `pid` / `app_name`."""
+    return rank_candidate_windows(windows, pid=pid, app_name=app_name)[0]
 
 
 def resolve_target_window_info(
@@ -417,20 +473,16 @@ def resolve_target_window_info(
     return select_best_window(windows, pid=pid, app_name=app_name)
 
 
-async def resolve_target_window_info_async(
+async def resolve_candidate_windows_async(
     *,
     client: CuaDriverClient,
     pid: int | None = None,
-    window_id: int | None = None,
     app_name: str | None = None,
     timeout_s: float = 5.0,
-) -> tuple[int, int, str | None]:
-    """Resolve `(pid, window_id, window_title)` over persistent `cua-driver` MCP client."""
-    if pid is not None and window_id is not None:
-        return pid, window_id, None
-
+) -> list[tuple[int, int, str | None]]:
+    """Return ranked candidate windows over persistent `cua-driver` MCP client."""
     if pid is None and not app_name:
-        raise ValueError("Provide either (pid and window_id), pid, or app_name.")
+        raise ValueError("Provide either pid or app_name.")
 
     payload: dict[str, Any] = {}
     if pid is not None:
@@ -446,7 +498,31 @@ async def resolve_target_window_info_async(
     if not isinstance(windows, list):
         raise RuntimeError("cua-driver list_windows returned unexpected structure.")
 
-    return select_best_window(windows, pid=pid, app_name=app_name)
+    return rank_candidate_windows(windows, pid=pid, app_name=app_name)
+
+
+async def resolve_target_window_info_async(
+    *,
+    client: CuaDriverClient,
+    pid: int | None = None,
+    window_id: int | None = None,
+    app_name: str | None = None,
+    timeout_s: float = 5.0,
+) -> tuple[int, int, str | None]:
+    """Resolve `(pid, window_id, window_title)` over persistent `cua-driver` MCP client."""
+    if pid is not None and window_id is not None:
+        return pid, window_id, None
+
+    if pid is None and not app_name:
+        raise ValueError("Provide either (pid and window_id), pid, or app_name.")
+
+    ranked = await resolve_candidate_windows_async(
+        client=client,
+        pid=pid,
+        app_name=app_name,
+        timeout_s=timeout_s,
+    )
+    return ranked[0]
 
 
 def resolve_target_window(
@@ -542,9 +618,6 @@ async def capture_window_screenshot_async(
         "max_dimension": max_dim,
         "screenshot_out_file": str(target_path),
     }
-    # Omit `session` so persistent MCP uses its private isolated transport session
-    # and CLI fallback uses a disposable implicit lease (never collides with ended labels,
-    # and `display_only=True` + `include_accessibility_tree=False` never invalidates tokens).
     is_err, _, raw_text, capture_ms = await client.call_tool(
         "get_window_state", payload, timeout_s=timeout_s
     )
@@ -631,27 +704,51 @@ def extract_expected_noul(
 def normalize_decision_questions(
     questions: dict[str, dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
-    """Normalize caller-provided question dicts into Gemini Decisions API format."""
-    needs_norm = any(
-        "type" not in q
-        or ("instructions" not in q and "question" in q)
-        or "true_description" in q
-        or "false_description" in q
-        or "expected" in q
-        or "scale" in q
-        or "labels" in q
-        or "min_score" in q
-        or "max_score" in q
-        or "min" in q
-        or "max" in q
-        or (q.get("type") == "score" and not q.get("criteria"))
-        for q in questions.values()
-    )
-    if not needs_norm:
+    """Validate and normalize caller-provided question dicts into Gemini Decisions API format.
+
+    Maps common boolean/rating aliases (e.g. `bool` -> `noul`) and fails fast on
+    unsupported free-text types (e.g. `text`) with an actionable error message.
+    """
+    if not isinstance(questions, dict) or not questions:
+        raise ValueError("`questions` must be a non-empty dict of question definitions.")
+
+    def _is_canonical(q: Any) -> bool:
+        if not isinstance(q, dict):
+            return False
+        qtype = q.get("type")
+        if qtype not in VALID_QUESTION_TYPES:
+            return False
+        if "instructions" not in q or not str(q.get("instructions") or "").strip():
+            return False
+        for shorthand in (
+            "question",
+            "true_description",
+            "false_description",
+            "expected",
+            "scale",
+            "labels",
+            "min_score",
+            "max_score",
+            "min",
+            "max",
+            "choices",
+        ):
+            if shorthand in q:
+                return False
+        if qtype == "score" and not q.get("criteria"):
+            return False
+        if qtype == "choice" and (not isinstance(q.get("criteria"), dict) or not q["criteria"]):
+            return False
+        return True
+
+    if all(_is_canonical(q) for q in questions.values()):
         return questions
 
     normalized: dict[str, dict[str, Any]] = {}
     for qid, raw_q in questions.items():
+        if not isinstance(raw_q, dict):
+            raise ValueError(f"Question '{qid}' must be a dict, got {type(raw_q).__name__}.")
+
         q = dict(raw_q)
         q.pop("expected", None)
         if "instructions" not in q and "question" in q:
@@ -665,15 +762,39 @@ def normalize_decision_questions(
         q.pop("min", None)
         q.pop("max", None)
 
-        if "type" not in q:
-            if "choices" in q:
+        raw_choices = q.pop("choices", None)
+        if raw_choices is not None and "criteria" not in q:
+            if isinstance(raw_choices, dict):
+                q["criteria"] = {str(k): str(v) for k, v in raw_choices.items()}
+            elif isinstance(raw_choices, list):
+                q["criteria"] = {f"c{i:02d}": str(v) for i, v in enumerate(raw_choices)}
+
+        if "type" not in q or q["type"] is None:
+            if isinstance(q.get("criteria"), dict) and raw_choices is not None:
                 q["type"] = "choice"
             elif isinstance(q.get("criteria"), list):
                 q["type"] = "score"
             else:
                 q["type"] = "noul"
+        else:
+            raw_type = str(q["type"]).strip().lower()
+            mapped_type = QUESTION_TYPE_ALIASES.get(raw_type, raw_type)
+            if mapped_type not in VALID_QUESTION_TYPES:
+                raise ValueError(
+                    f"Unsupported question type {q['type']!r} for '{qid}'. "
+                    "Gemini Decisions API only supports 'noul' (yes/no probability), "
+                    "'choice' (select from criteria dict), and 'score' (numeric criteria list) — "
+                    "it cannot generate free-text answers. To inspect or summarize a page, "
+                    "run a JS script with questions=None (e.g. `return await ui.pageOutline(app);`)."
+                )
+            q["type"] = mapped_type
 
-        if q.get("type") == "score" and not q.get("criteria"):
+        if not str(q.get("instructions") or "").strip():
+            raise ValueError(
+                f"Question '{qid}' is missing 'instructions' (or shorthand 'question')."
+            )
+
+        if q["type"] == "score" and not q.get("criteria"):
             q["criteria"] = [
                 "1: Completely safe / read-only",
                 "2: Low impact / easily reversible",
@@ -681,6 +802,13 @@ def normalize_decision_questions(
                 "4: Significant / hard to reverse",
                 "5: Irreversible data loss or destructive",
             ]
+
+        if q["type"] == "choice":
+            if not isinstance(q.get("criteria"), dict) or not q["criteria"]:
+                raise ValueError(
+                    f"Choice question '{qid}' requires a non-empty 'criteria' dict "
+                    "(e.g. {'a': 'Option A', 'z_other': 'None of the above'})."
+                )
 
         true_desc = q.pop("true_description", None)
         false_desc = q.pop("false_description", None)
@@ -694,6 +822,11 @@ def normalize_decision_questions(
 
         normalized[qid] = q
     return normalized
+
+
+def validate_decision_questions(questions: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Fail-fast validation wrapper around `normalize_decision_questions`."""
+    return normalize_decision_questions(questions)
 
 
 def evaluate_noul(
@@ -1179,23 +1312,36 @@ class DecisionEngine:
 
         merged_expected = extract_expected_noul(questions, expected_noul)
         normalized_questions = normalize_decision_questions(questions)
+        timeout_s = max(1.0, float(self.config.decisions_timeout_s))
 
         start = time.perf_counter()
         aio_decisions = getattr(getattr(self.client, "aio", None), "decisions", None)
         aio_create = getattr(aio_decisions, "create", None)
-        if aio_create is not None and asyncio.iscoroutinefunction(aio_create):
-            response = await aio_create(
-                model=self.config.decision_model,
-                input=input_blocks,
-                questions=normalized_questions,
-            )
-        else:
-            response = await asyncio.to_thread(
-                self.client.decisions.create,
-                model=self.config.decision_model,
-                input=input_blocks,
-                questions=normalized_questions,
-            )
+        try:
+            if aio_create is not None and asyncio.iscoroutinefunction(aio_create):
+                response = await asyncio.wait_for(
+                    aio_create(
+                        model=self.config.decision_model,
+                        input=input_blocks,
+                        questions=normalized_questions,
+                    ),
+                    timeout=timeout_s,
+                )
+            else:
+                response = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self.client.decisions.create,
+                        model=self.config.decision_model,
+                        input=input_blocks,
+                        questions=normalized_questions,
+                    ),
+                    timeout=timeout_s,
+                )
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError(
+                f"Gemini Decisions API timed out after {timeout_s:.1f}s."
+            ) from exc
+
         latency_ms = int((time.perf_counter() - start) * 1000)
         return self._finalize_response(
             response=response,
