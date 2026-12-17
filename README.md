@@ -22,6 +22,8 @@ Tests were run in **Antigravity**. In the test run, **Gemini 4 Hydrogen on low e
 
 ### Complex Multi-Step Suite (`tests/BENCHMARK_COMPLEX.md`, Gemini 4 Hydrogen Low)
 
+![Complex Benchmark: cua-decisions-mcp vs cua-driver only](assets/benchmark_complex.png)
+
 | Task | `cua-driver` only (Control) | `cua-decisions-mcp` (`gemini-decision-2`) | Delta |
 | :--- | :--- | :--- | :--- |
 | **C1. OAuth Web Form** (modal, 4 fields, checkbox, verify) | PASS • ~44s • 26 entries • ≥1 screenshot | PASS • ~55s • **16 entries** • **0 screenshots** (1,323 dec tok) | **-38% steps** • 0 vision tok in LLM |
